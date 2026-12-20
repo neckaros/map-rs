@@ -145,28 +145,42 @@ step.
 #### Place names
 
 A tile drawn by `OpenFreeMap` also gives its places, as data: `TileImage::places`
-(read it before `into_rgba`). They are the points of the tile's `place` layer
+(read it before `into_rgba` or `into_bgra`, or take them with `take_places`). They
+are the points of the tile's `place` layer
 (cities, towns, villages and hamlets, suburbs, quarters and neighbourhoods, states
 and provinces) and of its `water_name` layer (oceans, seas, lakes, bays...), each
-with its name, kind, position and importance (from its class, then its rank in the
-tile: the lower, the more important). Only places inside the tile's own area count,
+with its name, kind, position and importance (the lower, the more important). A
+city's importance comes from its rank on the scale of Natural Earth's (New York and
+Paris about 1, Lyon about 3.5, the smallest cities up to 6.5), so the two compare;
+another place's is its class (a state 4, a town 8, a village 11, a neighbourhood
+13.5, a sea 3, a lake 9), its rank ordering it within its class only. Only places inside the tile's own area count,
 never those of its buffer, so two neighbouring tiles never give the same place; a
 tile deeper than zoom 14 gives the places of the zoom 14 tile inside its own area.
 Countries, continents, islands and names along lines (rivers, roads) are left out.
 No second download, no other cache: the places come with the tile already read.
 
 Names are the local ones (`name`); `OpenFreeMap::builder().language("fr")` prefers
-`name:fr` where a place has it. A place with no name is left out.
+`name:fr` where a place has it. A place with no name is left out. Natural Earth's
+names stay in English whatever the language.
 
-The app gives `labels::merge` the places of the tiles shown (one zoom) and Natural
-Earth's, then `labels::place` places the result: the most important first, none
-overlapping. The one rule of `merge`:
+The app gives `labels::merge` the places of the tiles shown and Natural Earth's,
+then `labels::place` places the result: the most important first, none
+overlapping. Merging is needed only when the tiles shown change; placing runs at
+every frame (40 tiles of 150 places against all of Natural Earth: about 0.5 ms to
+merge, 0.2 ms to place). The one rule of `merge`:
 
 - where a street tile (not a stand-in, which gives no places) covers a place, the
   tile's places are used, not Natural Earth's;
-- elsewhere Natural Earth's are, except a city with the same name as a tile's place
-  close by (the same town, across a tile's edge);
+- elsewhere Natural Earth's are, except a settlement with the same name as a tile's
+  settlement within about 20 km (the same town, across a tile's edge). Natural
+  Earth's names are in English (Munich, Geneva), the tiles' local (München,
+  Genève): those never match, but a place a tile covers is left out whatever its
+  name;
 - countries always come from Natural Earth.
+
+The tiles may be of several zooms (a tile standing in for children not loaded yet):
+a tile given twice counts once, and where a deeper tile shows, its places replace
+those of the shallower tile under it, which still names the rest of its area.
 
 ```rust,ignore
 let mut tiles = Vec::new();

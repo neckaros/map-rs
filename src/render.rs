@@ -438,20 +438,29 @@ impl TileImage {
     }
 
     /// The image with the places of its tile, as data: names the app writes over the
-    /// map (see [`labels::merge`](crate::labels::merge)).
+    /// map (see [`labels::merge`](crate::labels::merge)). A stand-in keeps none: on
+    /// one, this changes nothing.
     pub fn with_places(mut self, places: TilePlaces) -> TileImage {
-        self.places = Some(places);
+        if !self.stand_in {
+            self.places = Some(places);
+        }
         self
     }
 
     /// The places of its tile, inside its own area, when its source gives them
     /// (OpenFreeMap does, Natural Earth does not: its names are
-    /// `natural_earth::places`); `None` for a
-    /// stand-in. Take them before the pixels
-    /// ([`into_rgba`](TileImage::into_rgba)), and hand those of the tiles shown to
+    /// `natural_earth::places`); `None` for a stand-in. Read them before the pixels
+    /// are taken ([`into_rgba`](TileImage::into_rgba),
+    /// [`into_bgra`](TileImage::into_bgra)), or take them
+    /// ([`take_places`](TileImage::take_places)), and hand those of the tiles shown to
     /// [`labels::merge`](crate::labels::merge).
     pub fn places(&self) -> Option<&TilePlaces> {
         self.places.as_ref()
+    }
+
+    /// Takes its places out (see [`TileImage::places`]), leaving none.
+    pub fn take_places(&mut self) -> Option<TilePlaces> {
+        self.places.take()
     }
 
     /// The image with the credit its source asks to show while it is on screen.
@@ -621,6 +630,25 @@ mod tests {
         };
         assert_ne!(hash(&padded), hash(&request));
         assert_eq!(request.with_padding(1000).padding(), MAX_PADDING);
+    }
+
+    #[test]
+    fn a_stand_in_never_has_places() {
+        use crate::labels::{LabelKind, Place};
+        let id = TileId::new(0, 0, 0).unwrap();
+        let places = TilePlaces::new(id, vec![Place::new("x", LabelKind::Town, 1., 1.)]);
+        let image = TileImage::from_rgba(1, 1, vec![0; 4])
+            .unwrap()
+            .with_places(places.clone());
+        assert_eq!(image.places(), Some(&places));
+        // Places given before it becomes a stand-in are dropped, after are ignored.
+        let stand_in = image.clone().into_stand_in();
+        assert_eq!(stand_in.places(), None);
+        assert_eq!(stand_in.with_places(places.clone()).places(), None);
+        // Taken out: none left.
+        let mut image = image;
+        assert_eq!(image.take_places(), Some(places));
+        assert_eq!(image.places(), None);
     }
 
     #[test]

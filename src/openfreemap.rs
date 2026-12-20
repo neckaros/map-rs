@@ -235,10 +235,12 @@ impl Builder {
 
     /// Names the places of the tiles in `language` (a code such as `fr`, read from
     /// their `name:<language>`) where they have such a name, else in their own
-    /// language (`name`), as unless set. An empty code is no language.
+    /// language (`name`), as unless set. The code is trimmed; a blank one is no
+    /// language. Natural Earth's names stay in English whatever the language.
     pub fn language(mut self, language: impl Into<String>) -> Builder {
         let language = language.into();
-        self.language = Some(language).filter(|language| !language.trim().is_empty());
+        let language = language.trim();
+        self.language = (!language.is_empty()).then(|| language.to_owned());
         self
     }
 
@@ -1040,6 +1042,31 @@ mod tests {
             .client(fake.clone())
             .tilejson_url(TILEJSON)
             .language("fr")
+            .build();
+        let image = french.render(&request(15, 2 * 8299, 2 * 5636)).unwrap();
+        assert_eq!(place_names(&image), ["Nord-ouest"]);
+    }
+
+    #[test]
+    fn a_language_is_trimmed_and_a_blank_one_is_none() {
+        let language = |code: &str| OpenFreeMap::builder().language(code).language;
+        assert_eq!(language(""), None);
+        assert_eq!(language("   "), None);
+        assert_eq!(language(" fr "), Some("fr".to_owned()));
+        // A blank one after a code: back to the own names.
+        let builder = OpenFreeMap::builder().language("fr").language(" ");
+        assert_eq!(builder.language, None);
+        // Read as `name:fr` in the tiles.
+        let fake = Fake::new("v1");
+        fake.tile(
+            "https://tiles.example/v1/14/8299/5636.pbf",
+            200,
+            places_tile(),
+        );
+        let french = OpenFreeMap::builder()
+            .client(fake.clone())
+            .tilejson_url(TILEJSON)
+            .language(" fr ")
             .build();
         let image = french.render(&request(15, 2 * 8299, 2 * 5636)).unwrap();
         assert_eq!(place_names(&image), ["Nord-ouest"]);

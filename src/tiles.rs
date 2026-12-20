@@ -17,10 +17,11 @@
 //! [`TileError::Cancelled`].
 //!
 //! The types here are made to grow without breaking: [`TileError`] is
-//! `non_exhaustive`, [`TileRequest`] and [`TileImage`] keep their fields private, and
-//! what sources may do later (give the place names of their tiles) comes as new
-//! methods of [`TileSource`] with a default, which every source keeps: that is how
-//! cancelling and credits came in 0.2.
+//! `non_exhaustive`, [`TileRequest`] and [`TileImage`] keep their fields private (the
+//! place names of a tile came in 0.3 as data of its image,
+//! [`TileImage::places`](crate::render::TileImage::places)), and what sources may do
+//! later comes as new methods of [`TileSource`] with a default, which every source
+//! keeps: that is how cancelling and credits came in 0.2.
 
 use std::fmt;
 use std::sync::Arc;

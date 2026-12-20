@@ -2,7 +2,9 @@
 //!
 //! A [`TileRequest`] says which tile, how many pixels wide (256 times the screen's
 //! scale, so the map stays sharp on a HiDPI screen) and in which [`Style`]: the
-//! colours the app gives from its theme. A [`TileImage`] is what comes back.
+//! colours the app gives from its theme. A [`TileImage`] is what comes back, with a
+//! padding of map around the tile if asked ([`TileRequest::with_padding`]), for an app
+//! that shows tiles scaled on a GPU.
 //!
 //! Only the shapes a tile shows are drawn: a shape outside the tile is skipped, as is
 //! one smaller than a pixel, a point closer than a pixel to the last one kept, and the
@@ -14,8 +16,12 @@ use crate::tiles::{Attribution, TileId};
 
 mod painter;
 
-/// The widest tile drawn, in pixels: 16 times 256. A larger request fails.
+/// The widest tile image drawn, in pixels, padding included: 16 times 256. A larger
+/// request fails.
 pub const MAX_TILE_SIZE: u32 = 4096;
+
+/// The widest padding of a tile image, in pixels: see [`TileRequest::with_padding`].
+pub const MAX_PADDING: u32 = 64;
 
 #[cfg(feature = "openfreemap")]
 pub(crate) use painter::FillRule;
@@ -309,12 +315,13 @@ impl RoadClass {
     ];
 }
 
-/// A tile to draw: which one, its width and height in pixels, and its style. It is a
-/// good key for a cache of tile images.
+/// A tile to draw: which one, its width and height in pixels, its padding and its
+/// style. It is a good key for a cache of tile images.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TileRequest {
     id: TileId,
     size: u32,
+    padding: u32,
     style: Style,
 }
 
@@ -325,8 +332,31 @@ impl TileRequest {
         TileRequest {
             id,
             size,
+            padding: 0,
             style: Style::default(),
         }
+    }
+
+    /// The request with `padding` pixels of map around the tile, on every side (at
+    /// most [`MAX_PADDING`]; 0 unless set): the image is
+    /// [`image_size`](TileRequest::image_size) pixels wide and tall, the tile itself
+    /// from `padding` to `padding + size` on both axes.
+    ///
+    /// For an app that shows tiles scaled on a GPU: a texture's linear filter reads
+    /// half a texel past the edge of what it draws, and without padding it blends
+    /// in whatever sits beside the image (another image of an atlas, or nothing),
+    /// leaving thin lines between tiles. Draw the image `padding` pixels larger on
+    /// every side (scaled as the tile is), clipped to the tile's own bounds: the
+    /// filter then reads more of the map. One or two pixels are enough.
+    ///
+    /// The padding is drawn as the tile is, from the same data: Natural Earth's is
+    /// the map around the tile. OpenFreeMap draws it from the data of the tile it
+    /// draws from, which reaches a little past that tile (its buffer); past that (a
+    /// padding wider than the buffer, at the edge of an overzoomed tile's data) it
+    /// may be the land's or the sea's colour.
+    pub fn with_padding(mut self, padding: u32) -> TileRequest {
+        self.padding = padding.min(MAX_PADDING);
+        self
     }
 
     /// The request in another style.
@@ -340,9 +370,22 @@ impl TileRequest {
         self.id
     }
 
-    /// Its width and height in pixels.
+    /// Its width and height in pixels: the tile's, without its padding.
     pub fn size(&self) -> u32 {
         self.size
+    }
+
+    /// Pixels of map around the tile, on every side: see
+    /// [`with_padding`](TileRequest::with_padding).
+    pub fn padding(&self) -> u32 {
+        self.padding
+    }
+
+    /// The width and height of its image: `size + 2 * padding`. A
+    /// [`TileSource`](crate::tiles::TileSource) of one's own returns an image of
+    /// that size.
+    pub fn image_size(&self) -> u32 {
+        self.size.saturating_add(self.padding * 2)
     }
 
     /// Its style.
@@ -472,9 +515,91 @@ impl TileImage {
     }
 }
 
+/// How far a padded tile is from the tile and its neighbours, in the largest
+/// difference of a channel: its inside against the tile drawn without padding, and
+/// its padding against the edges of the tiles around it (those in the world). Every
+/// pixel counts, those on the edge of an image too.
+#[cfg(all(test, any(feature = "natural_earth", feature = "openfreemap")))]
+pub(crate) fn padding_differences(
+    request: TileRequest,
+    padding: u32,
+    render: impl Fn(&TileRequest) -> TileImage,
+) -> (u8, u8) {
+    let (size, p) = (request.size, padding);
+    let padded = render(&request.with_padding(p));
+    assert_eq!(
+        (padded.width(), padded.height()),
+        (size + 2 * p, size + 2 * p)
+    );
+    let plain = render(&request);
+    let difference = |a: &TileImage,
+                      (ax, ay): (u32, u32),
+                      b: &TileImage,
+                      (bx, by): (u32, u32),
+                      (w, h): (u32, u32)| {
+        let mut most = 0;
+        for y in 0..h {
+            for x in 0..w {
+                let (Some(one), Some(other)) = (a.pixel(ax + x, ay + y), b.pixel(bx + x, by + y))
+                else {
+                    panic!("outside an image");
+                };
+                for (c, d) in one.to_rgba().into_iter().zip(other.to_rgba()) {
+                    most = most.max(c.abs_diff(d));
+                }
+            }
+        }
+        most
+    };
+    let inside = difference(&padded, (p, p), &plain, (0, 0), (size, size));
+    let id = request.id;
+    let mut edges = 0;
+    for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+        let neighbour = id
+            .x()
+            .checked_add_signed(dx)
+            .zip(id.y().checked_add_signed(dy))
+            .and_then(|(x, y)| TileId::new(id.zoom(), x, y));
+        let Some(neighbour) = neighbour else {
+            continue;
+        };
+        let beside = render(&TileRequest {
+            id: neighbour,
+            ..request
+        });
+        // The padding on that side against the strip of the neighbour it shows.
+        let (at, from, area) = match (dx, dy) {
+            (-1, _) => ((0, p), (size - p, 0), (p, size)),
+            (1, _) => ((p + size, p), (0, 0), (p, size)),
+            (_, -1) => ((p, 0), (0, size - p), (size, p)),
+            _ => ((p, p + size), (0, 0), (size, p)),
+        };
+        edges = edges.max(difference(&padded, at, &beside, from, area));
+    }
+    (inside, edges)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_padding_is_part_of_the_request_and_capped() {
+        let id = TileId::new(3, 4, 2).unwrap();
+        let request = TileRequest::new(id, 256);
+        assert_eq!((request.padding(), request.image_size()), (0, 256));
+        let padded = request.with_padding(2);
+        assert_eq!((padded.padding(), padded.image_size()), (2, 260));
+        // Told apart, so a cache keyed by request keeps both.
+        assert_ne!(padded, request);
+        let hash = |request: &TileRequest| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            request.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_ne!(hash(&padded), hash(&request));
+        assert_eq!(request.with_padding(1000).padding(), MAX_PADDING);
+    }
 
     #[test]
     fn an_image_is_made_from_whole_pixels() {

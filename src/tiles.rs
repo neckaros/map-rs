@@ -182,7 +182,8 @@ impl fmt::Display for Attribution {
 /// Drawing is synchronous, and may take milliseconds (or a download): call it off the
 /// UI thread. A source is shared between threads, and draws several tiles at once.
 pub trait TileSource: Send + Sync {
-    /// Draws `request`'s tile, at its size and in its style.
+    /// Draws `request`'s tile, at its size and in its style, with its padding: an
+    /// image [`TileRequest::image_size`] pixels wide and tall.
     fn render(&self, request: &TileRequest) -> Result<TileImage, TileError>;
 
     /// Draws `request`'s tile unless `cancel` is set first: a source checks it between

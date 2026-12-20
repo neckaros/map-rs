@@ -331,10 +331,10 @@ impl TileSource for OpenFreeMap {
         request: &TileRequest,
         cancel: &AtomicBool,
     ) -> Result<TileImage, TileError> {
-        let size = request.size();
-        if size == 0 || size > MAX_TILE_SIZE {
+        let (size, extent) = (request.size(), request.image_size());
+        if size == 0 || extent > MAX_TILE_SIZE {
             return Err(TileError::Failed(format!(
-                "a tile cannot be {size} pixels wide (at most {MAX_TILE_SIZE})"
+                "a tile image cannot be {extent} pixels wide (at most {MAX_TILE_SIZE})"
             )));
         }
         let cancelled = || cancel.load(Ordering::Relaxed);
@@ -948,6 +948,19 @@ mod tests {
         let image = map.render(&request(16, 8299 * 4 + 3, 5636 * 4)).unwrap();
         assert_eq!(image.pixel(32, 32), Some(LAND));
         assert_eq!(fake.calls().len(), 2);
+        // Padded, cancellable or not: the tile and 2 pixels around it, drawn from the
+        // same data (the water, its left half, fills the padding on the left too).
+        let padded = request(16, 8299 * 4 + 1, 5636 * 4).with_padding(2);
+        let image = map.render(&padded).unwrap();
+        assert_eq!((image.width(), image.height()), (68, 68));
+        assert_eq!(image.pixel(0, 34), Some(WATER));
+        let cancel = AtomicBool::new(false);
+        assert_eq!(map.render_cancellable(&padded, &cancel), Ok(image));
+        // Past the largest image: refused before anything is asked.
+        let calls = fake.calls().len();
+        let huge = TileRequest::new(TileId::new(16, 0, 0).unwrap(), MAX_TILE_SIZE).with_padding(1);
+        assert!(matches!(map.render(&huge), Err(TileError::Failed(_))));
+        assert_eq!(fake.calls().len(), calls);
     }
 
     #[test]
@@ -1580,6 +1593,18 @@ mod tests {
             assert_eq!(drawn.attribution(), None);
             assert_eq!(drawn, NaturalEarth.render(&request(3, 4, 2)).unwrap());
             assert_eq!(map.attribution(), Some(ATTRIBUTION));
+        }
+
+        #[test]
+        fn a_stand_in_keeps_the_padding() {
+            let offline = Fake::new("v1");
+            offline.offline.store(true, Ordering::Relaxed);
+            let map = source(&offline).with_natural_earth();
+            let padded = request(3, 4, 2).with_padding(2);
+            let drawn = map.render(&padded).unwrap();
+            assert!(drawn.is_stand_in());
+            assert_eq!((drawn.width(), drawn.height()), (68, 68));
+            assert_eq!(drawn, NaturalEarth.render(&padded).unwrap().into_stand_in());
         }
 
         #[test]

@@ -224,6 +224,44 @@ mod tests {
         assert_eq!(image.pixel(128, 100), Some(LAND));
     }
 
+    #[test]
+    fn a_padded_tile_is_the_tile_with_the_map_around_it() {
+        // Zoom 14 and, overzoomed from its data, zoom 16 tiles inside it (with all
+        // their neighbours inside it too): water, a park, a building, a motorway
+        // crossing their edges.
+        let data = TileId::new(14, 8299, 5636).unwrap();
+        let layers = sample(data);
+        for (id, size) in [
+            (TileId::new(16, 8299 * 4 + 1, 5636 * 4 + 1).unwrap(), 256u32),
+            (TileId::new(16, 8299 * 4 + 2, 5636 * 4 + 2).unwrap(), 512),
+            (TileId::new(15, 8299 * 2, 5636 * 2 + 1).unwrap(), 256),
+        ] {
+            let request = TileRequest::new(id, size).with_style(style());
+            for padding in [1, 2, 8] {
+                let (inside, edges) = crate::render::padding_differences(request, padding, |r| {
+                    draw(r, &layers).unwrap()
+                });
+                assert_eq!((inside, edges), (0, 0), "{id} {size} {padding}");
+            }
+        }
+        // The zoom 14 tile itself: its padding comes from the data's buffer, here a
+        // road reaching 64 units (4 pixels) past it on both sides.
+        let bytes = TileBuilder::new()
+            .layer(
+                "transportation",
+                vec![F::line(&[(-64, 2048), (4160, 2048)]).tag("class", "motorway")],
+            )
+            .build();
+        let layers = decode(&bytes, data).unwrap();
+        let request = TileRequest::new(data, 256)
+            .with_style(style())
+            .with_padding(2);
+        let image = draw(&request, &layers).unwrap();
+        assert_eq!((image.width(), image.height()), (260, 260));
+        assert_eq!(image.pixel(0, 130), Some(ROAD));
+        assert_eq!(image.pixel(259, 130), Some(ROAD));
+    }
+
     impl TileImage {
         /// Every pixel of the area.
         fn pixels_in(

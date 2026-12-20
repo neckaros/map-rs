@@ -1,6 +1,6 @@
 [package]
 name = "map-rs"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A slippy map for Rust apps, without a UI framework: a Web Mercator view, map tiles drawn as images, place labels as data and weighted points"
@@ -45,7 +45,7 @@ required-features = ["natural_earth"]
 
 [[example]]
 name = "openfreemap_tiles"
-required-features = ["ureq"]
+required-features = ["ureq", "natural_earth"]
 
 [[example]]
 name = "openfreemap_times"

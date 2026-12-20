@@ -34,6 +34,8 @@ crate gives it, with its own toolkit. Nothing in it depends on a UI crate.
 - **`labels`**: place names placed for a view, as data (text, kind, position,
   anchor): the most important first, none overlapping, inside the view. Text never
   becomes pixels in a tile: fonts and colours are the app's, which measures them.
+  The names come from Natural Earth and from OpenFreeMap's tiles (see
+  [Place names](#place-names)).
 - **`points`**: an app's weighted points on the map: where each is on screen, its
   radius from its share of the heaviest, the one under the pointer, the grid cell
   size for a zoom.
@@ -134,12 +136,67 @@ if let Some(credit) = image.attribution() {
 - **Cancelling**: `TileSource::render_cancellable` takes a flag, checked before the
   download, while waiting for a turn, before decoding and before drawing; a
   cancelled drawing is `TileError::Cancelled`, which no fallback draws.
-- **Text** is never drawn in a tile. Names of streets and places from the tiles are
-  for a later version, as data, as Natural Earth's labels are.
+- **Text** is never drawn in a tile: a tile gives its place names as data (below).
 
 `cargo run --release --features ureq --example openfreemap_tiles` writes
 OpenFreeMap tiles and views to PNG files; `--example openfreemap_times` measures each
 step.
+
+#### Place names
+
+A tile drawn by `OpenFreeMap` also gives its places, as data: `TileImage::places`
+(read it before `into_rgba` or `into_bgra`, or take them with `take_places`). They
+are the points of the tile's `place` layer
+(cities, towns, villages and hamlets, suburbs, quarters and neighbourhoods, states
+and provinces) and of its `water_name` layer (oceans, seas, lakes, bays...), each
+with its name, kind, position and importance (the lower, the more important). A
+city's importance comes from its rank on the scale of Natural Earth's (New York and
+Paris about 1, Lyon about 3.5, the smallest cities up to 6.5), so the two compare;
+another place's is its class (a state 4, a town 8, a village 11, a neighbourhood
+13.5, a sea 3, a lake 9), its rank ordering it within its class only. Only places inside the tile's own area count,
+never those of its buffer, so two neighbouring tiles never give the same place; a
+tile deeper than zoom 14 gives the places of the zoom 14 tile inside its own area.
+Countries, continents, islands and names along lines (rivers, roads) are left out.
+No second download, no other cache: the places come with the tile already read.
+
+Names are the local ones (`name`); `OpenFreeMap::builder().language("fr")` prefers
+`name:fr` where a place has it. A place with no name is left out. Natural Earth's
+names stay in English whatever the language.
+
+The app gives `labels::merge` the places of the tiles shown and Natural Earth's,
+then `labels::place` places the result: the most important first, none
+overlapping. Merging is needed only when the tiles shown change; placing runs at
+every frame (40 tiles of 150 places against all of Natural Earth: about 0.5 ms to
+merge, 0.2 ms to place). The one rule of `merge`:
+
+- where a street tile (not a stand-in, which gives no places) covers a place, the
+  tile's places are used, not Natural Earth's;
+- elsewhere Natural Earth's are, except a settlement with the same name as a tile's
+  settlement within about 20 km (the same town, across a tile's edge). Natural
+  Earth's names are in English (Munich, Geneva), the tiles' local (München,
+  Genève): those never match, but a place a tile covers is left out whatever its
+  name;
+- countries always come from Natural Earth.
+
+The tiles may be of several zooms (a tile standing in for children not loaded yet):
+a tile given twice counts once, and where a deeper tile shows, its places replace
+those of the shallower tile under it, which still names the rest of its area.
+
+```rust,ignore
+let mut tiles = Vec::new();
+for tile in view.tiles() {
+    let image = map.render(&TileRequest::new(tile.id(), 512))?;
+    tiles.extend(image.places().cloned());
+    // Show the image.
+}
+let names = labels::merge(&tiles, natural_earth::places());
+let labels = labels::place(&view, names, |text, kind| measure(text, kind));
+```
+
+Kinds (`LabelKind`, open to more): `Country`, `Capital`, `City`, `State`, `Town`,
+`Village` (and hamlets), `Suburb` (quarters and neighbourhoods too), `Sea` (and
+oceans) and `Water` (lakes, bays, straits...), so the app can write water in its
+own style. A settlement's name sits beside its dot, the others' are centered.
 
 #### Terms, credit and privacy
 
@@ -188,8 +245,7 @@ Rust 1.88 or later.
 
 ## Later
 
-Names of streets and places from OpenFreeMap's tiles, as data (new defaulted
-methods of `TileSource`), written by the app as Natural Earth's labels are.
+Names of streets along their lines, as data.
 
 ## Publishing
 

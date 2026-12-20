@@ -395,6 +395,24 @@ impl<'a> Feature<'a> {
     }
 }
 
+impl Feature<'_> {
+    /// The first point of its geometry, a point (or the first of several): `None`
+    /// when it has none.
+    pub fn first_point(&self) -> Result<Option<(i64, i64)>, Error> {
+        let mut data = Message::new(self.geometry);
+        if data.is_done() {
+            return Ok(None);
+        }
+        let command = data.u32()?;
+        if command & 7 != 1 || command >> 3 == 0 {
+            return Err("a point that is not a move");
+        }
+        let x = zigzag(data.u32()?);
+        let y = zigzag(data.u32()?);
+        Ok(Some((x, y)))
+    }
+}
+
 fn zigzag(value: u32) -> i64 {
     i64::from((value >> 1) as i32 ^ -((value & 1) as i32))
 }
@@ -541,8 +559,8 @@ mod tests {
         let over = tile_of("unused", 1, &EMPTY_FEATURE, MAX_FEATURES + 1);
         assert!(count_features(&over).is_err());
         let id = crate::tiles::TileId::new(0, 0, 0).unwrap();
-        assert!(crate::openfreemap::decode::decode(&full, id).is_ok());
-        assert!(crate::openfreemap::decode::decode(&over, id).is_err());
+        assert!(crate::openfreemap::decode::decode(&full, id, None).is_ok());
+        assert!(crate::openfreemap::decode::decode(&over, id, None).is_err());
         // Counted across layers.
         let split = tile_of("unused", 2, &EMPTY_FEATURE, MAX_FEATURES / 2 + 1);
         assert!(count_features(&split).is_err());

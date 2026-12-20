@@ -179,7 +179,7 @@ mod tests {
                 vec![F::line(&[(0, 2048), (4096, 2048)]).tag("class", "motorway")],
             )
             .build();
-        decode(&bytes, id).unwrap()
+        decode(&bytes, id, None).unwrap()
     }
 
     #[test]
@@ -252,7 +252,7 @@ mod tests {
                 vec![F::line(&[(-64, 2048), (4160, 2048)]).tag("class", "motorway")],
             )
             .build();
-        let layers = decode(&bytes, data).unwrap();
+        let layers = decode(&bytes, data, None).unwrap();
         let request = TileRequest::new(data, 256)
             .with_style(style())
             .with_padding(2);

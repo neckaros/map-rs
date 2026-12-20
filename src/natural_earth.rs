@@ -209,12 +209,12 @@ fn parse(bytes: &[u8], kind: u8) -> Option<Vec<Shape>> {
             for _ in 0..points {
                 let (lon, lat) = (f64::from(reader.f32()?), f64::from(reader.f32()?));
                 let (x, y) = project(lon, lat);
-                ring.push([x as f32, y as f32]);
+                ring.push([x, y]);
             }
             rings.push(ring);
         }
         shapes.push(Shape {
-            bounds: [x0 as f32, y0 as f32, x1 as f32, y1 as f32],
+            bounds: [x0, y0, x1, y1],
             rings,
         });
     }

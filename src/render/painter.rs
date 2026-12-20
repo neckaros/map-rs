@@ -14,12 +14,15 @@ use super::{Color, MAX_TILE_SIZE, Style, TileImage, TileRequest};
 use crate::tiles::TileError;
 use crate::view::TILE_SIZE;
 
-/// A shape of a vector layer, in Mercator.
+/// A shape of a vector layer, in Mercator, in `f64`: an `f32` between 0 and 1 is off
+/// by up to 3e-8, which is pixels from zoom 17 (and 256 pixels at zoom 24 with tiles of
+/// 512), while labels and an app's points are placed in `f64`. Only a tile's own
+/// pixels become `f32`, for tiny-skia.
 pub(crate) struct Shape {
     /// `[x0, y0, x1, y1]` in Mercator, smallest first.
-    pub bounds: [f32; 4],
+    pub bounds: [f64; 4],
     /// Filled: closed rings, filled even-odd (holes are lakes). Stroked: open lines.
-    pub rings: Vec<Vec<[f32; 2]>>,
+    pub rings: Vec<Vec<[f64; 2]>>,
 }
 
 /// Shapes smaller than this, in pixels, are skipped.
@@ -157,7 +160,7 @@ impl TilePainter {
         let [cx0, cy0, cx1, cy1] = self.cull;
         let mut builder = PathBuilder::new();
         for shape in shapes {
-            let [x0, y0, x1, y1] = shape.bounds.map(f64::from);
+            let [x0, y0, x1, y1] = shape.bounds;
             if x1 < cx0 || x0 > cx1 || y1 < cy0 || y0 > cy1 {
                 continue;
             }
@@ -192,14 +195,13 @@ impl TilePainter {
     /// pixel, never twice the same in a row, in the tile's pixels; then, when it
     /// reaches past the tile and its margin, a closed ring clipped to them (one piece)
     /// or an open line cut to them (a piece each time it comes back in).
-    fn ring(&mut self, ring: &[[f32; 2]], closed: bool) {
+    fn ring(&mut self, ring: &[[f64; 2]], closed: bool) {
         let (lo, hi) = (-self.margin, self.size + self.margin);
         self.snapped.clear();
         let mut inside = true;
         for &[x, y] in ring {
-            let snap = |value: f32, origin: f64| {
-                (f64::from(value) * self.world * SNAP).round() / SNAP - origin
-            };
+            let snap =
+                |value: f64, origin: f64| (value * self.world * SNAP).round() / SNAP - origin;
             let point = (snap(x, self.origin.0), snap(y, self.origin.1));
             if self.snapped.last() == Some(&point) {
                 continue;
@@ -349,7 +351,7 @@ mod tests {
     use super::*;
     use crate::tiles::TileId;
 
-    fn square(x0: f32, y0: f32, x1: f32, y1: f32) -> Shape {
+    fn square(x0: f64, y0: f64, x1: f64, y1: f64) -> Shape {
         Shape {
             bounds: [x0, y0, x1, y1],
             rings: vec![vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]],
@@ -409,7 +411,7 @@ mod tests {
     fn far_points_are_clipped_without_changing_the_tile() {
         // A ring around tile 4/5/5 with many points far west of it.
         let mut ring = vec![[0.0, 0.0]];
-        ring.extend((0..1000).map(|i| [0.01, i as f32 / 1000.]));
+        ring.extend((0..1000).map(|i| [0.01, f64::from(i) / 1000.]));
         ring.extend([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0]]);
         let id = TileId::new(4, 5, 5).unwrap();
         let mut tile = painter(id, 256);
@@ -469,6 +471,38 @@ mod tests {
             spots.push(f64::from(tile.points[0].0) + tile.origin.0);
         }
         assert_eq!(spots[0], spots[1]);
+    }
+
+    #[test]
+    fn a_vertex_lands_on_the_pixel_of_its_projection_at_the_deepest_zooms() {
+        // A border vertex of the Pyrenees, at zoom 24 with tiles of 512 pixels: in
+        // `f32` Mercator it would move by up to 256 pixels.
+        // Stored as Natural Earth's files hold it: longitude and latitude in `f32`.
+        let (x, y) = crate::view::project(f64::from(2.429856_f32), f64::from(42.367542_f32));
+        for (zoom, size) in [(17u8, 512u32), (24, 512), (24, 1024)] {
+            let world = f64::from(1u32 << zoom) * f64::from(size);
+            let id = TileId::new(
+                zoom,
+                (x * world / f64::from(size)) as u32,
+                (y * world / f64::from(size)) as u32,
+            )
+            .unwrap();
+            let mut tile = painter(id, size);
+            tile.ring(&[[x, y], [x + 1e-9, y]], false);
+            let (px, py) = tile.points[0];
+            let (ox, oy) = tile.origin;
+            // Through `f32` Mercator it would be 2 pixels off at zoom 17, 256 at zoom 24.
+            assert!((f64::from(x as f32) - x).abs() * world >= 2., "zoom {zoom}");
+            // Within the snapping grid (a quarter pixel) of where the view puts it.
+            assert!(
+                (f64::from(px) + ox - x * world).abs() <= 0.125,
+                "zoom {zoom}"
+            );
+            assert!(
+                (f64::from(py) + oy - y * world).abs() <= 0.125,
+                "zoom {zoom}"
+            );
+        }
     }
 
     #[test]

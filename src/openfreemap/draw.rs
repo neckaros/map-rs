@@ -179,7 +179,7 @@ mod tests {
                 vec![F::line(&[(0, 2048), (4096, 2048)]).tag("class", "motorway")],
             )
             .build();
-        decode(bytes, id).unwrap()
+        decode(&bytes, id).unwrap()
     }
 
     #[test]

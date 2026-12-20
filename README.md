@@ -85,6 +85,10 @@ if let Some(credit) = image.attribution() {
 - **Errors**: offline, a timeout or a server error is `TileError::Unavailable` (a
   `Fallback` draws a stand-in, the app asks again later); a 404 or an empty tile is
   `TileError::Missing` (Natural Earth draws it for good).
+- **Decoding** is the crate's own, small reader of Mapbox Vector Tiles: every read
+  checked, buffers grown only with what the tile holds, and a tile past 200,000
+  features or 2 million points refused, so a broken or hostile tile is an error,
+  never a crash or a huge allocation.
 - **Fetching** is blocking, at most 4 requests at a time, with timeouts, through the
   `HttpClient` trait: `UreqClient` (rustls, gzip) unless the app gives its own. The
   user agent is `map-rs/<version>`, nothing about the app or its user.
@@ -129,11 +133,11 @@ tiles each per zoom), each step apart:
 
 | zoom | tile (KB) | download | read from the cache | decode | draw  |
 |-----:|----------:|---------:|--------------------:|-------:|------:|
-| 6    | 291       | 35 ms    | 0.4 ms              | 7 ms   | 12 ms |
-| 8    | 211       | 30 ms    | 0.3 ms              | 7 ms   | 15 ms |
-| 10   | 132       | 29 ms    | 0.3 ms              | 4 ms   | 9 ms  |
-| 12   | 113       | 28 ms    | 0.3 ms              | 5 ms   | 6 ms  |
-| 14   | 376       | 28 ms    | 0.4 ms              | 10 ms  | 16 ms |
+| 6    | 291       | 35 ms    | 0.4 ms              | 1.2 ms | 12 ms |
+| 8    | 211       | 33 ms    | 0.3 ms              | 1.4 ms | 17 ms |
+| 10   | 132       | 29 ms    | 0.5 ms              | 1.3 ms | 11 ms |
+| 12   | 113       | 28 ms    | 0.3 ms              | 1.2 ms | 6 ms  |
+| 14   | 376       | 30 ms    | 0.4 ms              | 2.3 ms | 17 ms |
 | 16   | (zoom 14) | -        | -                   | -      | 6 ms  |
 
 The download is from OpenFreeMap's CDN, near, the tile not yet kept; a tile decoded

@@ -43,6 +43,11 @@
 //!   [`TileError::Missing`]: the fallback draws the tile for good. After a request
 //!   found no answer, tiles not kept on disk are unavailable at once for 5 s,
 //!   without waiting for the network again.
+//! - **Decoding** is the crate's own reader of Mapbox Vector Tiles: every read is
+//!   checked, buffers grow only with what the tile holds, and a tile past 200,000
+//!   features or 2 million points is refused: a broken or hostile tile (from the
+//!   network or a file changed on disk) is an error, never a panic or a huge
+//!   allocation.
 //! - **Fetching** is blocking ([`HttpClient`]; [`UreqClient`] unless the app gives its
 //!   own), at most 4 requests at a time, with timeouts. Its user agent is
 //!   [`USER_AGENT`], `map-rs/<version>`, nothing about the app or its user.
@@ -82,6 +87,7 @@ mod cache;
 mod decode;
 mod draw;
 mod http;
+mod mvt;
 #[cfg(test)]
 mod testing;
 
@@ -462,7 +468,7 @@ impl Inner {
         if cancelled() {
             return Err(TileError::Cancelled);
         }
-        let layers = match decode::decode(bytes, data) {
+        let layers = match decode::decode(&bytes, data) {
             Ok(layers) => Arc::new(layers),
             Err(why) => {
                 if let Some(cache) = &self.cache {

@@ -7,6 +7,8 @@ pub(crate) struct Feature {
     kind: u32,
     geometry: Vec<u32>,
     tags: Vec<(String, TagValue)>,
+    /// Tags written as given, past the tables if need be.
+    raw_tags: Option<Vec<u32>>,
 }
 
 enum TagValue {
@@ -46,6 +48,7 @@ impl Feature {
             kind: 2,
             geometry,
             tags: Vec::new(),
+            raw_tags: None,
         }
     }
 
@@ -69,7 +72,25 @@ impl Feature {
             kind: 3,
             geometry,
             tags: Vec::new(),
+            raw_tags: None,
         }
+    }
+
+    /// A feature of `kind` (2 a line, 3 a polygon) whose geometry is `commands`,
+    /// as given.
+    pub fn raw(kind: u32, commands: Vec<u32>) -> Feature {
+        Feature {
+            kind,
+            geometry: commands,
+            tags: Vec::new(),
+            raw_tags: None,
+        }
+    }
+
+    /// The feature with these tag indices, as given.
+    pub fn raw_tags(mut self, tags: Vec<u32>) -> Feature {
+        self.raw_tags = Some(tags);
+        self
     }
 
     /// The feature with a text property.
@@ -148,7 +169,7 @@ impl TileBuilder {
                 tags.extend([key_index as u32, values.len() as u32 - 1]);
             }
             let mut body = Vec::new();
-            packed(2, &tags, &mut body);
+            packed(2, feature.raw_tags.as_ref().unwrap_or(&tags), &mut body);
             key(3, 0, &mut body);
             varint(u64::from(feature.kind), &mut body);
             packed(4, &feature.geometry, &mut body);

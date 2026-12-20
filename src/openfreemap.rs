@@ -417,7 +417,8 @@ impl Inner {
             return current.ok_or_else(unread);
         }
         state.tried_at = Some(now);
-        let read = self.get(&self.tilejson_url).and_then(|bytes| {
+        // Every tile waits for it: never cancelled.
+        let read = self.get(&self.tilejson_url, &|| false).and_then(|bytes| {
             let tilejson = parse_tilejson(&bytes).map_err(TileError::Unavailable)?;
             Ok((tilejson, bytes))
         });
@@ -455,10 +456,7 @@ impl Inner {
         let bytes = match kept {
             Some(bytes) => bytes,
             None => {
-                if cancelled() {
-                    return Err(TileError::Cancelled);
-                }
-                let bytes = self.get(&url)?;
+                let bytes = self.get(&url, cancelled)?;
                 if let Some(cache) = &self.cache {
                     cache.put(&url, &bytes);
                 }
@@ -501,8 +499,12 @@ impl Inner {
     }
 
     /// The body at `url`: Missing for a 404 or an empty body, Unavailable for no
-    /// answer or another status.
-    fn get(&self, url: &str) -> Result<Vec<u8>, TileError> {
+    /// answer or another status, Cancelled when `cancelled` turns true before the
+    /// request starts, also while it waits for its turn.
+    fn get(&self, url: &str, cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>, TileError> {
+        if cancelled() {
+            return Err(TileError::Cancelled);
+        }
         if lock(&self.unreachable_until).is_some_and(|until| Instant::now() < until) {
             return Err(TileError::Unavailable(
                 "OpenFreeMap could not be reached a moment ago".into(),
@@ -510,6 +512,10 @@ impl Inner {
         }
         let answer = {
             let _permit = self.fetching.acquire();
+            // The tile may have left the screen while it waited.
+            if cancelled() {
+                return Err(TileError::Cancelled);
+            }
             self.client.get(url)
         };
         let response = match answer {
@@ -846,6 +852,58 @@ mod tests {
             map.render(&request(3, 4, 3)),
             Err(TileError::Unavailable(_))
         ));
+    }
+
+    /// A client whose requests wait until released, saying when each starts.
+    struct Blocking {
+        started: Mutex<std::sync::mpsc::Sender<String>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl HttpClient for Arc<Blocking> {
+        fn get(&self, url: &str) -> Result<HttpResponse, String> {
+            let _ = self.started.lock().unwrap().send(url.to_owned());
+            let _ = self.release.lock().unwrap().recv();
+            Ok(HttpResponse::new(404, Vec::new()))
+        }
+    }
+
+    #[test]
+    fn a_drawing_cancelled_while_waiting_for_its_turn_never_requests() {
+        let (started, starts) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let client = Arc::new(Blocking {
+            started: Mutex::new(started),
+            release: Mutex::new(released),
+        });
+        let map = OpenFreeMap::builder()
+            .client(client)
+            .max_parallel(1)
+            .build();
+        let inner = &map.inner;
+        let cancel = AtomicBool::new(false);
+        let (checked, checks) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            // The first request holds the only turn until released.
+            scope.spawn(|| inner.get("https://tiles.example/first", &|| false));
+            assert_eq!(starts.recv().unwrap(), "https://tiles.example/first");
+            let second = scope.spawn(|| {
+                let cancelled = || {
+                    let now = cancel.load(Ordering::Relaxed);
+                    let _ = checked.send(());
+                    now
+                };
+                inner.get("https://tiles.example/second", &cancelled)
+            });
+            // Checked before waiting: not cancelled yet. Now waiting for its turn, the
+            // tile leaves the screen, and the first request ends.
+            checks.recv().unwrap();
+            cancel.store(true, Ordering::Relaxed);
+            release.send(()).unwrap();
+            assert_eq!(second.join().unwrap(), Err(TileError::Cancelled));
+        });
+        // The second request never started.
+        assert!(starts.try_recv().is_err());
     }
 
     #[test]

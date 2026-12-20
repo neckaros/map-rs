@@ -24,8 +24,11 @@ const MAX_NAME: usize = 160;
 /// come from, so a tile kept never goes out of date: a new version has new URLs, and
 /// the tiles of the old one go as the least recently used.
 ///
-/// It is shared between the threads drawing tiles. The order of use is kept across
-/// runs in the files' modification times. One process uses a folder at a time.
+/// It is shared between the threads drawing tiles: a file is published, read and
+/// removed under the lock of the index, so the index always says what the folder
+/// holds (a file is written beside it first, outside the lock). The order of use is
+/// kept across runs in the files' modification times. One process uses a folder at a
+/// time.
 ///
 /// A file that cannot be written or read is a tile not kept, never an error: the tile
 /// is downloaded again.
@@ -158,7 +161,8 @@ impl DiskCache {
     /// The bytes kept for `key`, marked used now; `None` when none are.
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         let name = file_name(key);
-        if !self.lock().touch(&name) {
+        let mut index = self.lock();
+        if !index.touch(&name) {
             return None;
         }
         let path = self.dir.join(&name);
@@ -171,7 +175,7 @@ impl DiskCache {
                 Some(bytes)
             }
             Err(_) => {
-                self.lock().remove(&name);
+                index.remove(&name);
                 None
             }
         }
@@ -191,22 +195,23 @@ impl DiskCache {
             let _ = fs::remove_file(&partial);
             return;
         }
+        // Published, counted and the files past the cap removed in one go: two writes
+        // of the same key, or a write and an eviction, never cross.
+        let mut index = self.lock();
         if fs::rename(&partial, self.dir.join(&name)).is_err() {
             let _ = fs::remove_file(&partial);
             return;
         }
-        let gone = {
-            let mut index = self.lock();
-            index.insert(name, size);
-            index.evict(self.max_bytes)
-        };
+        index.insert(name, size);
+        let gone = index.evict(self.max_bytes);
         self.delete(gone);
     }
 
     /// Removes what is kept for `key`.
     pub fn remove(&self, key: &str) {
         let name = file_name(key);
-        if self.lock().remove(&name) {
+        let mut index = self.lock();
+        if index.remove(&name) {
             let _ = fs::remove_file(self.dir.join(name));
         }
     }
@@ -366,5 +371,31 @@ mod tests {
         assert!(cache.size() <= 64 * 50);
         let files = fs::read_dir(&dir.0).unwrap().count() as u64;
         assert_eq!(files * 64, cache.size());
+    }
+
+    #[test]
+    fn writes_of_the_same_key_at_once_count_the_file_kept() {
+        let dir = TempDir::new("same-key");
+        let cache = DiskCache::open(&dir.0, 1 << 20).unwrap();
+        std::thread::scope(|scope| {
+            for thread in 1..=8u8 {
+                let cache = &cache;
+                scope.spawn(move || {
+                    for round in 0..50 {
+                        let bytes = vec![thread; usize::from(thread) * 10 + round];
+                        cache.put("same", &bytes);
+                        if let Some(read) = cache.get("same") {
+                            // Whole: one write's bytes, never two mixed.
+                            assert!(read.iter().all(|&b| b == read[0]));
+                        }
+                    }
+                });
+            }
+        });
+        // The size counted is the file kept.
+        let kept = fs::metadata(dir.0.join(file_name("same"))).unwrap().len();
+        assert_eq!(cache.size(), kept);
+        assert_eq!(cache.get("same").map(|b| b.len() as u64), Some(kept));
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 }

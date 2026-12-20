@@ -2,17 +2,38 @@
 name = "map-rs"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.88"
 description = "A slippy map for Rust apps, without a UI framework: a Web Mercator view, map tiles drawn as images, place labels as data and weighted points"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/neckaros/map-rs"
 readme = "README.md"
 keywords = ["map", "tiles", "mercator", "natural-earth", "gis"]
 categories = ["graphics", "rendering", "science::geo"]
-# Not published until the crate has its first version.
-publish = false
+exclude = ["/.github", "/examples-out", "/.gitattributes", "/.gitignore", "/clippy.toml", "/rust-toolchain.toml"]
 
 [lib]
 name = "map_rs"
 
+[features]
+default = ["natural_earth"]
+# The land, borders and place names of Natural Earth, built in (about 5.5 MB).
+natural_earth = []
+
 [dependencies]
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+
+[dev-dependencies]
+# The example writes its tiles as PNG files.
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd", "png-format"] }
+
+[[example]]
+name = "render_tiles"
+required-features = ["natural_earth"]
+
+[[example]]
+name = "tile_times"
+required-features = ["natural_earth"]
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

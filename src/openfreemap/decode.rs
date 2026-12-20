@@ -61,11 +61,12 @@ enum Kind {
 }
 
 /// Reads the vector tile `bytes`, the tile `id`. An error when they are not one, or
-/// hold more than [`mvt::MAX_FEATURES`] features or [`mvt::MAX_VERTICES`] points.
+/// hold more than [`mvt::MAX_FEATURES`] features, [`mvt::MAX_TABLE`] keys and values
+/// or [`mvt::MAX_VERTICES`] points.
 pub(crate) fn decode(bytes: &[u8], id: TileId) -> Result<Layers, String> {
     let mut layers = Layers::default();
     let count = f64::from(1u32 << id.zoom());
-    let (mut features, mut vertices) = (0usize, 0usize);
+    let mut vertices = 0;
     for layer in mvt::layers(bytes) {
         let layer = layer?;
         let classify: fn(&Props) -> Result<Option<Kind>, mvt::Error> = match layer.name {
@@ -88,10 +89,6 @@ pub(crate) fn decode(bytes: &[u8], id: TileId) -> Result<Layers, String> {
             ]
         };
         for feature in layer.features() {
-            features += 1;
-            if features > mvt::MAX_FEATURES {
-                return Err("the tile has too many features".into());
-            }
             let feature = feature?;
             if !matches!(feature.kind, GeomType::Line | GeomType::Polygon) {
                 continue;

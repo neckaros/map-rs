@@ -95,8 +95,9 @@ if let Some(credit) = image.attribution() {
   cannot be read is removed and downloaded again.
 - **Decoding** is the crate's own, small reader of Mapbox Vector Tiles: every read
   checked, buffers grown only with what the tile holds, and a tile past 200,000
-  features or 2 million points refused, so a broken or hostile tile is an error,
-  never a crash or a huge allocation.
+  features, 200,000 keys and values or 2 million points refused while it is read
+  (layers not drawn count too), so a broken or hostile tile is an error, never a
+  crash or a huge allocation.
 - **Fetching** is blocking, at most 4 requests at a time, with timeouts, through the
   `HttpClient` trait: the app's own (`OpenFreeMap::builder().client(...)`, the
   `openfreemap` feature alone), or `UreqClient` with the `ureq` feature (rustls,

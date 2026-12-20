@@ -52,7 +52,8 @@
 //!   without waiting for the network again.
 //! - **Decoding** is the crate's own reader of Mapbox Vector Tiles: every read is
 //!   checked, buffers grow only with what the tile holds, and a tile past 200,000
-//!   features or 2 million points is refused: a broken or hostile tile (from the
+//!   features, 200,000 keys and values or 2 million points is refused while it is
+//!   read (layers not drawn count too): a broken or hostile tile (from the
 //!   network or a file changed on disk) is an error, never a panic or a huge
 //!   allocation.
 //! - **Fetching** is blocking ([`HttpClient`]: the app's own, or `UreqClient` with the

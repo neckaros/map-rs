@@ -5,12 +5,17 @@
 //! Tiles come from the network or from files on disk: anything may be in them. Every
 //! read is checked (a varint past 10 bytes, a field past the end, a command past its
 //! data, an index past its table are errors, never panics), buffers grow only with
-//! what the data really holds, and a tile is refused past [`MAX_FEATURES`] features or
-//! [`MAX_VERTICES`] points.
+//! what the data really holds, and a tile is refused past [`MAX_FEATURES`] features,
+//! [`MAX_TABLE`] keys and values or [`MAX_VERTICES`] points, counted in every layer
+//! (those not drawn too) before anything past them is kept.
 
 /// The most features read in a tile. The busiest tiles of OpenFreeMap hold about
 /// 20,000.
 pub(crate) const MAX_FEATURES: usize = 200_000;
+
+/// The most keys and values read in a tile, its layers together. The busiest tiles of
+/// OpenFreeMap hold about 16,000.
+pub(crate) const MAX_TABLE: usize = 200_000;
 
 /// The most points read in a tile (32 MB of them). The busiest tiles of OpenFreeMap
 /// hold about 100,000.
@@ -115,15 +120,44 @@ impl<'a> Message<'a> {
     }
 }
 
-/// The layers of a tile, each read when asked.
+/// What a tile has used of its budgets so far, its layers together.
+#[derive(Default)]
+struct Budget {
+    features: usize,
+    table: usize,
+}
+
+impl Budget {
+    /// Counts one more feature: an error past [`MAX_FEATURES`].
+    fn feature(&mut self) -> Result<(), Error> {
+        if self.features >= MAX_FEATURES {
+            return Err("the tile has too many features");
+        }
+        self.features += 1;
+        Ok(())
+    }
+
+    /// Counts one more key or value: an error past [`MAX_TABLE`].
+    fn entry(&mut self) -> Result<(), Error> {
+        if self.table >= MAX_TABLE {
+            return Err("the tile has too many keys and values");
+        }
+        self.table += 1;
+        Ok(())
+    }
+}
+
+/// The layers of a tile, each read when asked; the tile's budgets of features, keys and
+/// values are counted in each one read.
 pub(crate) fn layers(tile: &[u8]) -> impl Iterator<Item = Result<Layer<'_>, Error>> {
     let mut message = Message::new(tile);
+    let mut budget = Budget::default();
     std::iter::from_fn(move || {
         while !message.is_done() {
             let found = (|| {
                 let (field, wire) = message.field()?;
                 if field == 3 && wire == Wire::Bytes {
-                    return Layer::read(message.bytes()?).map(Some);
+                    return Layer::read(message.bytes()?, &mut budget).map(Some);
                 }
                 message.skip(wire)?;
                 Ok(None)
@@ -162,7 +196,9 @@ pub(crate) struct Layer<'a> {
 }
 
 impl<'a> Layer<'a> {
-    fn read(data: &'a [u8]) -> Result<Layer<'a>, Error> {
+    /// Reads a layer, counting its features, keys and values in `budget` before
+    /// keeping each.
+    fn read(data: &'a [u8], budget: &mut Budget) -> Result<Layer<'a>, Error> {
         let mut message = Message::new(data);
         let mut layer = Layer {
             name: "",
@@ -177,14 +213,21 @@ impl<'a> Layer<'a> {
                     layer.name =
                         std::str::from_utf8(message.bytes()?).map_err(|_| "a layer's name")?;
                 }
-                (2, Wire::Bytes) => layer.features.push(message.bytes()?),
+                (2, Wire::Bytes) => {
+                    budget.feature()?;
+                    layer.features.push(message.bytes()?);
+                }
                 (3, Wire::Bytes) => {
+                    budget.entry()?;
                     // A key not in UTF-8 matches no name looked for.
                     layer
                         .keys
                         .push(std::str::from_utf8(message.bytes()?).unwrap_or(""));
                 }
-                (4, Wire::Bytes) => layer.values.push(read_value(message.bytes()?)?),
+                (4, Wire::Bytes) => {
+                    budget.entry()?;
+                    layer.values.push(read_value(message.bytes()?)?);
+                }
                 (5, Wire::Varint) => layer.extent = message.u32()?,
                 (15, Wire::Varint) => match message.varint()? {
                     1 | 2 => {}
@@ -454,6 +497,61 @@ mod tests {
         let feature = layer.features().next().unwrap().unwrap();
         let mut vertices = MAX_VERTICES - 1;
         assert!(feature.rings(|x, y| (x, y), &mut vertices).is_err());
+    }
+
+    /// A tile of `layers` layers named `name`, each of `fields` copies of `field`
+    /// (a field of a layer, written whole).
+    fn tile_of(name: &str, layers: usize, field: &[u8], fields: usize) -> Vec<u8> {
+        fn varint(mut value: usize, out: &mut Vec<u8>) {
+            while value >= 0x80 {
+                out.push((value as u8 & 0x7f) | 0x80);
+                value >>= 7;
+            }
+            out.push(value as u8);
+        }
+        let mut layer = vec![0x0a, name.len() as u8];
+        layer.extend_from_slice(name.as_bytes());
+        layer.extend_from_slice(&[0x78, 0x02]);
+        for _ in 0..fields {
+            layer.extend_from_slice(field);
+        }
+        let mut tile = Vec::new();
+        for _ in 0..layers {
+            tile.push(0x1a);
+            varint(layer.len(), &mut tile);
+            tile.extend_from_slice(&layer);
+        }
+        tile
+    }
+
+    /// Reads every layer of `tile`: how many features they hold.
+    fn count_features(tile: &[u8]) -> Result<usize, Error> {
+        layers(tile).try_fold(0, |count, layer| Ok(count + layer?.features.len()))
+    }
+
+    #[test]
+    fn features_keys_and_values_past_the_budget_are_refused_while_read() {
+        const EMPTY_FEATURE: [u8; 2] = [0x12, 0x00];
+        const EMPTY_KEY: [u8; 2] = [0x1a, 0x00];
+        const EMPTY_VALUE: [u8; 2] = [0x22, 0x00];
+        // Up to the budget: read.
+        let full = tile_of("unused", 1, &EMPTY_FEATURE, MAX_FEATURES);
+        assert_eq!(count_features(&full), Ok(MAX_FEATURES));
+        // One more, in a layer never drawn: refused.
+        let over = tile_of("unused", 1, &EMPTY_FEATURE, MAX_FEATURES + 1);
+        assert!(count_features(&over).is_err());
+        let id = crate::tiles::TileId::new(0, 0, 0).unwrap();
+        assert!(crate::openfreemap::decode::decode(&full, id).is_ok());
+        assert!(crate::openfreemap::decode::decode(&over, id).is_err());
+        // Counted across layers.
+        let split = tile_of("unused", 2, &EMPTY_FEATURE, MAX_FEATURES / 2 + 1);
+        assert!(count_features(&split).is_err());
+        // Keys and values, together.
+        let table = tile_of("unused", 2, &EMPTY_KEY, MAX_TABLE / 2);
+        assert!(count_features(&table).is_ok());
+        let mut over = tile_of("unused", 2, &EMPTY_KEY, MAX_TABLE / 2);
+        over.extend(tile_of("unused", 1, &EMPTY_VALUE, 1));
+        assert!(count_features(&over).is_err());
     }
 
     #[test]

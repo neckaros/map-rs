@@ -60,6 +60,30 @@ let labels = natural_earth::labels(&view, |text, _kind| (text.len() as f32 * 7.,
 `cargo run --release --example render_tiles` writes a few tiles and two whole views
 to PNG files; `cargo run --release --example tile_times` measures the drawing.
 
+### Showing tiles scaled on a GPU
+
+Between zoom levels a tile is shown larger or smaller than its image, and a GPU's
+linear filter then reads half a texel past the image's edge: whatever sits next to it
+in a texture atlas, which shows as thin lines between tiles. Ask for a padding of map
+around the tile, 1 or 2 pixels (2 is safest), and draw the image that much larger on
+every side, clipped to the tile:
+
+```rust,ignore
+let request = TileRequest::new(tile.id(), 512).with_padding(2);
+let image = source.render(&request)?; // request.image_size() = 516 pixels wide
+let scale = tile.size() / 512.;       // screen pixels per image pixel
+let pad = 2. * scale;
+// Clip to the tile, then paint the whole image around it.
+clip(tile.origin(), tile.size());
+paint(&image, (tile.origin().0 - pad, tile.origin().1 - pad), tile.size() + 2. * pad);
+```
+
+The padding is real map, drawn as the tile is; the tile's own pixels are the same with
+or without it. Past what an OpenFreeMap tile's data holds (a few pixels around it,
+its buffer) a padding may be the land's or the sea's colour. The padding is part of the
+request (a cache keyed by requests keeps padded and unpadded images apart), at most
+64 pixels.
+
 ### OpenFreeMap
 
 With `features = ["ureq"]` (which turns on `openfreemap`):

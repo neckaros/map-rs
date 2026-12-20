@@ -43,6 +43,13 @@ const SNAP: f64 = 4.;
 /// The least pixels around a tile still drawn; wide borders draw more (`margin`).
 const MARGIN: f64 = 4.;
 
+/// Pixels drawn past the image on every side, then cut off. tiny-skia clips what it
+/// strokes at the edge of what it draws, which changes the anti-aliasing of lines
+/// (thin ones most) within a few pixels of it: past the guard, the image's own pixels,
+/// its edges too, are drawn as anywhere else, the same as in the next tile or in a
+/// padding.
+const GUARD: u32 = 8;
+
 /// How far a stroke reaches past its line, in widths: half a width, and up to twice a
 /// width at a mitered corner (tiny-skia's miter limit is 4).
 const STROKE_REACH: f64 = 2.;
@@ -54,16 +61,21 @@ pub(crate) struct TilePainter {
     pixmap: Pixmap,
     /// Pixels of the whole world at this tile's zoom and size.
     world: f64,
-    /// The tile's top left corner, in pixels of that world.
+    /// The top left corner of what is drawn, in pixels of that world: the tile's, less
+    /// the padding and the guard.
     origin: Point,
+    /// The tile's width, without its padding: strokes are as wide as in a tile of
+    /// this size.
     size: f64,
+    /// The width drawn: the tile's, its padding and the guard on both sides.
+    extent: f64,
     style: Style,
     /// Whether the background is opaque: then every pixel is.
     opaque: bool,
-    /// Pixels around the tile still drawn: what the widest stroke reaches into it, at
-    /// least [`MARGIN`].
+    /// Pixels around the image still drawn: what the widest stroke reaches into it,
+    /// at least [`MARGIN`].
     margin: f64,
-    /// The tile in Mercator, grown by `margin`: shapes outside it are skipped.
+    /// The image in Mercator, grown by `margin`: shapes outside it are skipped.
     cull: [f64; 4],
     /// The pieces of the last ring or line on the tile, end to end.
     points: Vec<(f32, f32)>,
@@ -86,29 +98,39 @@ impl TilePainter {
         request: &TileRequest,
         widest: f32,
     ) -> Result<TilePainter, TileError> {
-        let size = request.size();
-        if size > MAX_TILE_SIZE {
+        let (size, padding, extent) = (request.size(), request.padding(), request.image_size());
+        if size == 0 || extent > MAX_TILE_SIZE {
             return Err(TileError::Failed(format!(
-                "a tile cannot be {size} pixels wide (at most {MAX_TILE_SIZE})"
+                "a tile image cannot be {extent} pixels wide (a tile of {size} and its \
+                 padding; at most {MAX_TILE_SIZE})"
             )));
         }
-        let mut pixmap = Pixmap::new(size, size)
-            .ok_or_else(|| TileError::Failed(format!("a tile cannot be {size} pixels wide")))?;
+        let drawn = extent + 2 * GUARD;
+        let mut pixmap = Pixmap::new(drawn, drawn).ok_or_else(|| {
+            TileError::Failed(format!("a tile image cannot be {extent} pixels wide"))
+        })?;
         let style = *request.style();
         pixmap.fill(skia(style.sea));
         let id = request.id();
         let count = f64::from(1u32 << id.zoom());
-        let size = f64::from(size);
+        let (size, padding) = (f64::from(size), f64::from(padding));
         let world = count * size;
         let stroke = f64::from(widest.max(0.)) * size / TILE_SIZE;
         let margin = MARGIN.max(stroke * STROKE_REACH + 1.);
-        let reach = margin / world;
+        // The padding is drawn as the tile is: what reaches into it is kept, the
+        // margin counted past it.
+        let padding = padding + f64::from(GUARD);
+        let reach = (margin + padding) / world;
         let [x0, y0, x1, y1] = id.mercator_bounds();
         Ok(TilePainter {
             pixmap,
             world,
-            origin: (f64::from(id.x()) * size, f64::from(id.y()) * size),
+            origin: (
+                f64::from(id.x()) * size - padding,
+                f64::from(id.y()) * size - padding,
+            ),
             size,
+            extent: f64::from(drawn),
             style,
             opaque: style.sea.to_rgba()[3] == 255,
             margin,
@@ -164,9 +186,10 @@ impl TilePainter {
         }
     }
 
-    /// The tile's pixels.
+    /// The image's pixels: the tile's and its padding's.
     pub fn finish(self) -> TileImage {
-        let (width, height) = (self.pixmap.width(), self.pixmap.height());
+        let drawn = self.pixmap.width() as usize;
+        let side = drawn - 2 * GUARD as usize;
         // Drawn over an opaque background, every pixel is opaque: premultiplied is the
         // same.
         let pixels = if self.opaque {
@@ -174,9 +197,17 @@ impl TilePainter {
         } else {
             self.pixmap.take_demultiplied()
         };
+        let guard = GUARD as usize;
+        // The guard cut off, in place: each row moves to its place, never after its own.
+        let mut pixels = pixels;
+        for row in 0..side {
+            let from = ((row + guard) * drawn + guard) * 4;
+            pixels.copy_within(from..from + side * 4, row * side * 4);
+        }
+        pixels.truncate(side * side * 4);
         TileImage {
-            width,
-            height,
+            width: side as u32,
+            height: side as u32,
             pixels,
             stand_in: false,
             attribution: None,
@@ -227,7 +258,7 @@ impl TilePainter {
     /// reaches past the tile and its margin, a closed ring clipped to them (one piece)
     /// or an open line cut to them (a piece each time it comes back in).
     fn ring(&mut self, ring: &[[f64; 2]], closed: bool) {
-        let (lo, hi) = (-self.margin, self.size + self.margin);
+        let (lo, hi) = (-self.margin, self.extent + self.margin);
         self.snapped.clear();
         let mut inside = true;
         for &[x, y] in ring {
@@ -449,7 +480,7 @@ mod tests {
         tile.ring(&ring, true);
         assert_eq!(tile.pieces, [0]);
         assert!(tile.points.len() < 10, "{}", tile.points.len());
-        let (lo, hi) = (-tile.margin as f32, (tile.size + tile.margin) as f32);
+        let (lo, hi) = (-tile.margin as f32, (tile.extent + tile.margin) as f32);
         assert!(
             tile.points
                 .iter()
@@ -467,7 +498,8 @@ mod tests {
 
     #[test]
     fn a_line_is_cut_into_its_pieces_on_the_tile() {
-        // Tile 1/0/0, 100 pixels: a line in, out past its right side, and back in.
+        // Tile 1/0/0, 100 pixels: a line in, out past its right side, and back in. In
+        // the pixels drawn, the guard's 8 included: cut at 100 + 2 * 8 + 4 (the margin).
         let mut tile = painter(TileId::new(1, 0, 0).unwrap(), 100);
         let line = [[0.1, 0.1], [0.4, 0.1], [0.9, 0.1], [0.4, 0.2], [0.3, 0.2]];
         tile.ring(&line, false);
@@ -475,12 +507,12 @@ mod tests {
         assert_eq!(
             tile.points,
             [
-                (20., 20.),
-                (80., 20.),
-                (104., 20.),
-                (104., 35.2),
-                (80., 40.),
-                (60., 40.)
+                (28., 28.),
+                (88., 28.),
+                (120., 28.),
+                (120., 41.6),
+                (88., 48.),
+                (68., 48.)
             ]
         );
         // Wholly outside: nothing.

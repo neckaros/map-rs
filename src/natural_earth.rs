@@ -357,6 +357,35 @@ mod tests {
     }
 
     #[test]
+    fn a_padded_tile_is_the_tile_with_the_map_around_it() {
+        let style = Style::default()
+            .with_sea(SEA)
+            .with_land(LAND)
+            .with_border(BORDER);
+        // Coasts and borders cross these tiles and their edges: the Pyrenees (zoom 5
+        // and 8), the Channel (zoom 7), at the screen's scale 1 and 2.
+        for (zoom, lon, lat, size) in [
+            (5u8, 0., 43., 256u32),
+            (8, 0.7, 42.7, 512),
+            (7, 1.5, 50.5, 256),
+        ] {
+            let (x, y) = project(lon, lat);
+            let count = f64::from(1u32 << zoom);
+            let id = TileId::new(zoom, (x * count) as u32, (y * count) as u32).unwrap();
+            // Thin borders (drawn as hairlines), and wider ones.
+            for width in [0.75, 1.5, 3.] {
+                let request = TileRequest::new(id, size).with_style(style.with_border_width(width));
+                for padding in [1, 2, 8] {
+                    let found = crate::render::padding_differences(request, padding, |r| {
+                        NaturalEarth.render(r).unwrap()
+                    });
+                    assert_eq!(found, (0, 0), "{id} {size} {width} {padding}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn tiles_show_land_on_land_and_sea_on_sea() {
         for zoom in [0, 2, 4, 6, 8, 12] {
             // Inland France, then the Bay of Biscay.

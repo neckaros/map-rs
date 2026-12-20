@@ -196,6 +196,21 @@ impl std::fmt::Debug for TileImage {
 }
 
 impl TileImage {
+    /// An image of `width × height` pixels, `rgba` holding red, green, blue and alpha
+    /// (not premultiplied) for each, row after row from the top: what a
+    /// [`TileSource`](crate::tiles::TileSource) of one's own returns. `None` when
+    /// `rgba` is not 4 bytes per pixel, or the image is empty.
+    pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Option<TileImage> {
+        let len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        (len > 0 && rgba.len() == len).then_some(TileImage {
+            width,
+            height,
+            pixels: rgba,
+        })
+    }
+
     /// Its width in pixels.
     pub fn width(&self) -> u32 {
         self.width
@@ -244,17 +259,21 @@ impl TileImage {
             .cycle()
             .take(size as usize * size as usize * 4)
             .collect();
-        TileImage {
-            width: size,
-            height: size,
-            pixels,
-        }
+        Self::from_rgba(size, size, pixels).unwrap()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_image_is_made_from_whole_pixels() {
+        let image = TileImage::from_rgba(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        assert_eq!(image.pixel(1, 0), Some(Color::rgba(5, 6, 7, 8)));
+        assert!(TileImage::from_rgba(2, 1, vec![0; 7]).is_none());
+        assert!(TileImage::from_rgba(0, 0, Vec::new()).is_none());
+    }
 
     #[test]
     fn styles_compare_by_value() {

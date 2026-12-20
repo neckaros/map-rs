@@ -26,6 +26,14 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "si
 # The example writes its tiles as PNG files.
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd", "png-format"] }
 
+[[example]]
+name = "render_tiles"
+required-features = ["natural_earth"]
+
+[[example]]
+name = "tile_times"
+required-features = ["natural_earth"]
+
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"

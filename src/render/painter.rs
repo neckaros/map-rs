@@ -26,8 +26,12 @@ const MIN_STEP: f64 = 0.75;
 /// into squares, and a moved point would open a seam between two of them.
 const SNAP: f64 = 4.;
 
-/// Pixels around a tile still drawn: what a line's width reaches into it.
+/// The least pixels around a tile still drawn; wide borders draw more (`margin`).
 const MARGIN: f64 = 4.;
+
+/// How far a stroke reaches past its line, in widths: half a width, and up to twice a
+/// width at a mitered corner (tiny-skia's miter limit is 4).
+const STROKE_REACH: f64 = 2.;
 
 /// Draws vector shapes on a tile.
 pub(crate) struct TilePainter {
@@ -38,7 +42,10 @@ pub(crate) struct TilePainter {
     origin: (f64, f64),
     size: f64,
     style: Style,
-    /// The tile in Mercator, grown by [`MARGIN`]: shapes outside it are skipped.
+    /// Pixels around the tile still drawn: what a border's stroke reaches into it, at
+    /// least [`MARGIN`].
+    margin: f64,
+    /// The tile in Mercator, grown by `margin`: shapes outside it are skipped.
     cull: [f64; 4],
     /// Every ring's points on the tile, reused.
     points: Vec<(f32, f32)>,
@@ -56,7 +63,9 @@ impl TilePainter {
         let count = f64::from(1u32 << id.zoom());
         let size = f64::from(size);
         let world = count * size;
-        let margin = MARGIN / world;
+        let stroke = f64::from(style.border_width) * size / TILE_SIZE;
+        let margin = MARGIN.max(stroke * STROKE_REACH + 1.);
+        let reach = margin / world;
         let [x0, y0, x1, y1] = id.mercator_bounds();
         Ok(TilePainter {
             pixmap,
@@ -64,7 +73,8 @@ impl TilePainter {
             origin: (f64::from(id.x()) * size, f64::from(id.y()) * size),
             size,
             style,
-            cull: [x0 - margin, y0 - margin, x1 + margin, y1 + margin],
+            margin,
+            cull: [x0 - reach, y0 - reach, x1 + reach, y1 + reach],
             points: Vec::new(),
         })
     }
@@ -155,7 +165,7 @@ impl TilePainter {
     /// only the first and the last. The lines between the points left out stay beyond
     /// that side, so what the tile shows of the ring, filled or stroked, is the same.
     fn ring(&mut self, ring: &[[f32; 2]]) {
-        let (lo, hi) = (-MARGIN, self.size + MARGIN);
+        let (lo, hi) = (-self.margin, self.size + self.margin);
         let outside = |x: f64, y: f64| -> u8 {
             u8::from(x < lo) | u8::from(x > hi) << 1 | u8::from(y < lo) << 2 | u8::from(y > hi) << 3
         };
@@ -295,6 +305,26 @@ mod tests {
         assert_eq!(image.pixel(6, 1), Some(Color::rgba(0, 0, 0, 0)));
         let bgra = image.into_bgra();
         assert_eq!(&bgra[..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn a_wide_border_just_outside_the_tile_still_reaches_into_it() {
+        // A line 5 pixels west of tile 1/1/0 (512 pixels), 12 pixels wide.
+        let x = 0.5 - 5. / 1024.;
+        let line = Shape {
+            bounds: [x, 0.1, x, 0.4],
+            rings: vec![vec![[x, 0.1], [x, 0.4]]],
+        };
+        let style = Style::default()
+            .with_sea(SEA)
+            .with_border(LAND)
+            .with_border_width(6.);
+        let request = TileRequest::new(TileId::new(1, 1, 0).unwrap(), 512).with_style(style);
+        let mut tile = TilePainter::new(&request).unwrap();
+        tile.stroke_borders(&[line]);
+        let image = tile.finish();
+        assert_eq!(image.pixel(0, 256), Some(LAND));
+        assert_eq!(image.pixel(2, 256), Some(SEA));
     }
 
     #[test]

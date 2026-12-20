@@ -256,12 +256,18 @@ impl DiskCache {
 /// The file kept for `key`: a 128-bit FNV-1a hash of it in lowercase hex, the same in
 /// every run and every Rust version, then the extension.
 fn file_name(key: &str) -> String {
+    format!("{}.{EXTENSION}", key_hash(key))
+}
+
+/// A 128-bit FNV-1a hash of `key` in lowercase hex, 32 digits: the same in every run
+/// and every Rust version.
+pub(crate) fn key_hash(key: &str) -> String {
     const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
     const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
     let hash = key.bytes().fold(OFFSET, |hash, byte| {
         (hash ^ u128::from(byte)).wrapping_mul(PRIME)
     });
-    format!("{hash:032x}.{EXTENSION}")
+    format!("{hash:032x}")
 }
 
 /// Whether `name` is the name of a file kept, as [`file_name`] makes them.

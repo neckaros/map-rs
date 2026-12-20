@@ -85,8 +85,8 @@ if let Some(credit) = image.attribution() {
 - **Tile URLs** come from OpenFreeMap's TileJSON (`https://tiles.openfreemap.org/planet`),
   read at the first tile, a day later, and when tiles fail (at most once a minute):
   they name the version of the planet, which changes when OpenFreeMap rebuilds it.
-  The last one read is kept in the cache, so an app started offline draws the tiles
-  it kept. One read at a time, in the background when there is one to draw with
+  The last one read is kept in the cache, by its URL, so an app started offline draws
+  the tiles it kept (and one reading another TileJSON never uses it). One read at a time, in the background when there is one to draw with
   meanwhile; started offline with none kept, it is asked again once the network
   may be back (5 s).
 - **Errors**: offline, a timeout or a server error is `TileError::Unavailable` (a

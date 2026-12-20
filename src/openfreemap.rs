@@ -38,7 +38,8 @@
 //!   ([`TILEJSON_URL`]), never written in the crate. It is read at the first tile,
 //!   again a day later, and again when a tile cannot be had (at most once a minute):
 //!   if it says anything new (a new planet, another deepest zoom), the tile is asked
-//!   again from it. With a [`DiskCache`], the last TileJSON read is kept, so an app
+//!   again from it. With a [`DiskCache`], the last TileJSON read is kept (by its URL:
+//!   a source reading another TileJSON never uses it), so an app
 //!   started offline still draws the tiles it kept. One read at a time: a day old or
 //!   kept TileJSON is read again in the background, the tiles drawing with it
 //!   meanwhile; only the first tiles, with none to use, wait for a read. Started
@@ -147,8 +148,11 @@ const DECODED: usize = 8;
 /// How often a thread waiting for its turn checks whether it was cancelled.
 const POLL: Duration = Duration::from_millis(50);
 
-/// The file of the cache holding the last TileJSON read.
-const TILEJSON_FILE: &str = "tilejson.json";
+/// The file of the cache holding the last TileJSON read from `url`: named by its URL,
+/// so a source reading another TileJSON never uses it.
+fn tilejson_file(url: &str) -> String {
+    format!("tilejson-{}.json", cache::key_hash(url))
+}
 
 /// OpenFreeMap as a tile source: see the [module](self).
 ///
@@ -197,7 +201,7 @@ impl Builder {
         self
     }
 
-    /// Keeps the tiles downloaded in `cache`, and the last TileJSON read.
+    /// Keeps the tiles downloaded in `cache`, and the last TileJSON read (by its URL).
     pub fn cache(mut self, cache: DiskCache) -> Builder {
         self.cache = Some(cache);
         self
@@ -222,7 +226,7 @@ impl Builder {
         let kept = self
             .cache
             .as_ref()
-            .and_then(|cache| cache.read_pinned(TILEJSON_FILE))
+            .and_then(|cache| cache.read_pinned(&tilejson_file(&self.tilejson_url)))
             .and_then(|bytes| parse_tilejson(&bytes).ok())
             .map(Arc::new);
         OpenFreeMap {
@@ -531,7 +535,7 @@ impl Inner {
         let no_answer = read.is_err() && self.offline();
         if let (Ok((_, bytes)), Some(cache)) = (&read, &self.cache) {
             // Kept for the next run before the read is said done.
-            cache.write_pinned(TILEJSON_FILE, bytes);
+            cache.write_pinned(&tilejson_file(&self.tilejson_url), bytes);
         }
         let mut state = lock(&self.tilejson);
         state.refreshing = false;
@@ -1223,7 +1227,7 @@ mod tests {
     fn a_kept_tilejson_draws_at_once_and_is_read_again_in_the_background() {
         let dir = TempDir::new("background-refresh");
         let cache = DiskCache::open(&dir.0, 1 << 20).unwrap();
-        cache.write_pinned(TILEJSON_FILE, &tilejson("v1"));
+        cache.write_pinned(&tilejson_file(TILEJSON), &tilejson("v1"));
         cache.put("https://tiles.example/v1/3/4/2.pbf", &water_tile());
         let (client, starts, release) = Blocking::new(false, Some(tilejson("v2")));
         let map = OpenFreeMap::builder()
@@ -1248,9 +1252,52 @@ mod tests {
             Some("https://tiles.example/v2/{z}/{x}/{y}.pbf")
         );
         // The new one is kept for the next run.
-        let kept = map.cache().unwrap().read_pinned(TILEJSON_FILE).unwrap();
+        let kept = map
+            .cache()
+            .unwrap()
+            .read_pinned(&tilejson_file(TILEJSON))
+            .unwrap();
         assert_eq!(kept, tilejson("v2"));
         assert!(starts.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_tilejson_kept_from_another_url_is_never_used() {
+        let dir = TempDir::new("other-tilejson");
+        let fake = Fake::new("v1");
+        fake.tile("https://tiles.example/v1/3/4/2.pbf", 200, water_tile());
+        {
+            let map = OpenFreeMap::builder()
+                .client(fake.clone())
+                .tilejson_url(TILEJSON)
+                .cache(DiskCache::open(&dir.0, 1 << 20).unwrap())
+                .build();
+            map.render(&request(3, 4, 2)).unwrap();
+        }
+        // The same folder, another TileJSON, which fails: nothing from the first.
+        let other = Arc::new(Fake::default());
+        other.tilejsons.lock().unwrap().push(b"<html>".to_vec());
+        let map = OpenFreeMap::builder()
+            .client(other.clone())
+            .tilejson_url("https://other.example/planet")
+            .cache(DiskCache::open(&dir.0, 1 << 20).unwrap())
+            .build();
+        assert_eq!(map.tile_url_template(), None);
+        assert!(matches!(
+            map.render(&request(3, 4, 2)),
+            Err(TileError::Unavailable(_))
+        ));
+        assert_eq!(other.calls(), ["https://other.example/planet"]);
+        // The first URL still finds its own.
+        let back = OpenFreeMap::builder()
+            .client(fake.clone())
+            .tilejson_url(TILEJSON)
+            .cache(DiskCache::open(&dir.0, 1 << 20).unwrap())
+            .build();
+        assert_eq!(
+            back.tile_url_template().as_deref(),
+            Some("https://tiles.example/v1/{z}/{x}/{y}.pbf")
+        );
     }
 
     #[test]

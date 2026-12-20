@@ -9,10 +9,23 @@ repository = "https://github.com/neckaros/map-rs"
 readme = "README.md"
 keywords = ["map", "tiles", "mercator", "natural-earth", "gis"]
 categories = ["graphics", "rendering", "science::geo"]
-# Not published until the crate has its first version.
-publish = false
+exclude = ["/.github", "/examples-out"]
 
 [lib]
 name = "map_rs"
 
+[features]
+default = ["natural_earth"]
+# The land, borders and place names of Natural Earth, built in (about 5.5 MB).
+natural_earth = []
+
 [dependencies]
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+
+[dev-dependencies]
+# The example writes its tiles as PNG files.
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd", "png-format"] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

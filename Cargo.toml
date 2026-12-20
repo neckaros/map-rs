@@ -1,6 +1,6 @@
 [package]
 name = "map-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A slippy map for Rust apps, without a UI framework: a Web Mercator view, map tiles drawn as images, place labels as data and weighted points"
@@ -18,9 +18,18 @@ name = "map_rs"
 default = ["natural_earth"]
 # The land, borders and place names of Natural Earth, built in (about 5.5 MB).
 natural_earth = []
+# OpenFreeMap's vector tiles (OpenStreetMap data), fetched online, cached on disk and
+# drawn in a quiet style; Natural Earth stands in for the tiles it cannot give. The
+# app gives its HTTP client, or enables `ureq`.
+openfreemap = ["dep:serde_json"]
+# OpenFreeMap with the HTTP client built in: ureq over rustls, checking certificates
+# with the system's verifier.
+ureq = ["openfreemap", "dep:ureq"]
 
 [dependencies]
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+serde_json = { version = "1", optional = true }
+ureq = { version = "3.6", default-features = false, features = ["rustls", "platform-verifier", "gzip"], optional = true }
 
 [dev-dependencies]
 # The example writes its tiles as PNG files.
@@ -33,6 +42,14 @@ required-features = ["natural_earth"]
 [[example]]
 name = "tile_times"
 required-features = ["natural_earth"]
+
+[[example]]
+name = "openfreemap_tiles"
+required-features = ["ureq"]
+
+[[example]]
+name = "openfreemap_times"
+required-features = ["ureq"]
 
 [lints.clippy]
 unwrap_used = "deny"

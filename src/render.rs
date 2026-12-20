@@ -10,14 +10,16 @@
 
 use std::hash::{Hash, Hasher};
 
-use crate::tiles::TileId;
+use crate::tiles::{Attribution, TileId};
 
 mod painter;
 
 /// The widest tile drawn, in pixels: 16 times 256. A larger request fails.
 pub const MAX_TILE_SIZE: u32 = 4096;
 
-#[cfg(feature = "natural_earth")]
+#[cfg(feature = "openfreemap")]
+pub(crate) use painter::FillRule;
+#[cfg(any(feature = "natural_earth", feature = "openfreemap"))]
 pub(crate) use painter::{Shape, TilePainter};
 
 /// A colour, red, green, blue and alpha from 0 to 255 (not premultiplied).
@@ -39,18 +41,52 @@ impl Color {
     pub const fn to_rgba(self) -> [u8; 4] {
         self.0
     }
+
+    /// This colour moved toward `other` by `share`, from 0 (this one) to 1 (`other`),
+    /// alpha included.
+    ///
+    /// ```
+    /// use map_rs::render::Color;
+    ///
+    /// let grey = Color::rgb(0, 0, 0).mix(Color::rgb(255, 255, 255), 0.5);
+    /// assert_eq!(grey, Color::rgb(128, 128, 128));
+    /// ```
+    pub fn mix(self, other: Color, share: f32) -> Color {
+        let share = if share.is_nan() {
+            0.
+        } else {
+            share.clamp(0., 1.)
+        };
+        let mut out = [0; 4];
+        for (i, channel) in out.iter_mut().enumerate() {
+            let (a, b) = (f32::from(self.0[i]), f32::from(other.0[i]));
+            *channel = (a + (b - a) * share).round() as u8;
+        }
+        Color(out)
+    }
 }
 
 /// The colours of the map, from the app's theme: the crate never picks them.
 ///
+/// Natural Earth draws the sea, the land and the borders. The vector tiles of
+/// OpenFreeMap (the `openfreemap` feature) draw more: water, green areas (parks,
+/// woods), buildings, roads by [`RoadClass`] and regional borders. Each of those
+/// colours derives from the sea, land and border colours unless the app sets it, so a
+/// dark theme stays dark: water is the sea, roads and buildings are mixes of the land
+/// and the borders, green is the land with a touch of green.
+///
 /// ```
-/// use map_rs::render::{Color, Style};
+/// use map_rs::render::{Color, RoadClass, Style};
 ///
 /// let dark = Style::default()
 ///     .with_sea(Color::rgb(24, 28, 36))
 ///     .with_land(Color::rgb(44, 48, 56))
 ///     .with_border(Color::rgb(90, 94, 104));
 /// assert_eq!(dark.land(), Color::rgb(44, 48, 56));
+/// // Derived until set.
+/// assert_eq!(dark.water(), Color::rgb(24, 28, 36));
+/// let dark = dark.with_road(RoadClass::Motorway, Color::rgb(120, 110, 90));
+/// assert_eq!(dark.road(RoadClass::Motorway), Color::rgb(120, 110, 90));
 /// ```
 #[derive(Debug, Clone, Copy)]
 pub struct Style {
@@ -58,6 +94,11 @@ pub struct Style {
     land: Color,
     border: Color,
     border_width: f32,
+    water: Option<Color>,
+    green: Option<Color>,
+    building: Option<Color>,
+    region_border: Option<Color>,
+    roads: [Option<Color>; RoadClass::COUNT],
 }
 
 impl Default for Style {
@@ -68,18 +109,26 @@ impl Default for Style {
             land: Color::rgb(250, 250, 250),
             border: Color::rgb(200, 204, 210),
             border_width: 0.75,
+            water: None,
+            green: None,
+            building: None,
+            region_border: None,
+            roads: [None; RoadClass::COUNT],
         }
     }
 }
 
+/// The tint mixed into the land for green areas.
+const GREEN_TINT: Color = Color::rgb(120, 170, 110);
+
 impl Style {
-    /// The style with this sea colour: the background of every tile.
+    /// The style with this sea colour: the background of every Natural Earth tile.
     pub fn with_sea(mut self, color: Color) -> Style {
         self.sea = color;
         self
     }
 
-    /// The style with this land colour.
+    /// The style with this land colour: the background of every vector tile.
     pub fn with_land(mut self, color: Color) -> Style {
         self.land = color;
         self
@@ -98,6 +147,42 @@ impl Style {
         if width.is_finite() {
             self.border_width = width.max(0.);
         }
+        self
+    }
+
+    /// The style with this colour for water in vector tiles: seas, lakes, rivers.
+    /// Unset, it is the sea's.
+    pub fn with_water(mut self, color: Color) -> Style {
+        self.water = Some(color);
+        self
+    }
+
+    /// The style with this colour for green areas in vector tiles: parks, gardens,
+    /// sports grounds, cemeteries; woods, wetlands and meadows take half of it, mixed
+    /// with the land. Unset, it is the land with a touch of green.
+    pub fn with_green(mut self, color: Color) -> Style {
+        self.green = Some(color);
+        self
+    }
+
+    /// The style with this colour for buildings in vector tiles. Unset, it is the land
+    /// mixed with a quarter of the borders' colour.
+    pub fn with_building(mut self, color: Color) -> Style {
+        self.building = Some(color);
+        self
+    }
+
+    /// The style with this colour for the borders of regions (states, provinces) in
+    /// vector tiles. Unset, it is the land mixed with 60% of the borders' colour.
+    pub fn with_region_border(mut self, color: Color) -> Style {
+        self.region_border = Some(color);
+        self
+    }
+
+    /// The style with this colour for the roads of `class` in vector tiles. Unset, it
+    /// is the land mixed with the borders' colour, more of it for larger roads.
+    pub fn with_road(mut self, class: RoadClass, color: Color) -> Style {
+        self.roads[class as usize] = Some(color);
         self
     }
 
@@ -120,6 +205,44 @@ impl Style {
     pub fn border_width(&self) -> f32 {
         self.border_width
     }
+
+    /// The colour of water in vector tiles.
+    pub fn water(&self) -> Color {
+        self.water.unwrap_or(self.sea)
+    }
+
+    /// The colour of green areas in vector tiles.
+    pub fn green(&self) -> Color {
+        self.green
+            .unwrap_or_else(|| self.land.mix(GREEN_TINT, 0.12))
+    }
+
+    /// The colour of buildings in vector tiles.
+    pub fn building(&self) -> Color {
+        self.building
+            .unwrap_or_else(|| self.land.mix(self.border, 0.25))
+    }
+
+    /// The colour of regional borders in vector tiles.
+    pub fn region_border(&self) -> Color {
+        self.region_border
+            .unwrap_or_else(|| self.land.mix(self.border, 0.6))
+    }
+
+    /// The colour of the roads of `class` in vector tiles.
+    pub fn road(&self, class: RoadClass) -> Color {
+        self.roads[class as usize].unwrap_or_else(|| {
+            let share = match class {
+                RoadClass::Motorway => 0.95,
+                RoadClass::Primary => 0.8,
+                RoadClass::Secondary => 0.65,
+                RoadClass::Minor => 0.5,
+                RoadClass::Path => 0.4,
+                RoadClass::Rail => 0.55,
+            };
+            self.land.mix(self.border, share)
+        })
+    }
 }
 
 impl PartialEq for Style {
@@ -128,6 +251,11 @@ impl PartialEq for Style {
             && self.land == other.land
             && self.border == other.border
             && self.border_width.to_bits() == other.border_width.to_bits()
+            && self.water == other.water
+            && self.green == other.green
+            && self.building == other.building
+            && self.region_border == other.region_border
+            && self.roads == other.roads
     }
 }
 
@@ -139,7 +267,46 @@ impl Hash for Style {
         self.land.hash(state);
         self.border.hash(state);
         self.border_width.to_bits().hash(state);
+        self.water.hash(state);
+        self.green.hash(state);
+        self.building.hash(state);
+        self.region_border.hash(state);
+        self.roads.hash(state);
     }
+}
+
+/// The kinds of roads a vector tile draws, each in its colour
+/// ([`Style::with_road`]) and at a width growing with the zoom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum RoadClass {
+    /// Motorways and trunk roads.
+    Motorway,
+    /// Primary roads.
+    Primary,
+    /// Secondary and tertiary roads.
+    Secondary,
+    /// Streets, service roads and tracks.
+    Minor,
+    /// Footways, cycleways, paths and pedestrian streets.
+    Path,
+    /// Railways.
+    Rail,
+}
+
+impl RoadClass {
+    /// How many classes there are.
+    const COUNT: usize = 6;
+
+    /// Every class, the least first: the order they are drawn in, larger roads on top.
+    pub const ALL: [RoadClass; RoadClass::COUNT] = [
+        RoadClass::Path,
+        RoadClass::Rail,
+        RoadClass::Minor,
+        RoadClass::Secondary,
+        RoadClass::Primary,
+        RoadClass::Motorway,
+    ];
 }
 
 /// A tile to draw: which one, its width and height in pixels, and its style. It is a
@@ -191,6 +358,7 @@ pub struct TileImage {
     height: u32,
     pixels: Vec<u8>,
     stand_in: bool,
+    attribution: Option<Attribution>,
 }
 
 impl std::fmt::Debug for TileImage {
@@ -199,6 +367,7 @@ impl std::fmt::Debug for TileImage {
             .field("width", &self.width)
             .field("height", &self.height)
             .field("stand_in", &self.stand_in)
+            .field("attribution", &self.attribution)
             .finish_non_exhaustive()
     }
 }
@@ -217,7 +386,21 @@ impl TileImage {
             height,
             pixels: rgba,
             stand_in: false,
+            attribution: None,
         })
+    }
+
+    /// The image with the credit its source asks to show while it is on screen.
+    pub fn with_attribution(mut self, attribution: Attribution) -> TileImage {
+        self.attribution = Some(attribution);
+        self
+    }
+
+    /// The credit to show while this image is on screen: the source that drew it asks
+    /// for it (OpenFreeMap does, Natural Earth does not). An app shows each different
+    /// credit of the tiles on screen once.
+    pub fn attribution(&self) -> Option<Attribution> {
+        self.attribution
     }
 
     /// The image marked as a stand-in: drawn by another source than the one asked,
@@ -314,5 +497,45 @@ mod tests {
         let image = TileImage::filled(2, Color::rgb(1, 2, 3));
         assert!(!image.is_stand_in());
         assert!(image.into_stand_in().is_stand_in());
+    }
+
+    #[test]
+    fn colours_derive_from_the_sea_land_and_borders_until_set() {
+        let style = Style::default()
+            .with_sea(Color::rgb(0, 0, 100))
+            .with_land(Color::rgb(0, 0, 0))
+            .with_border(Color::rgb(200, 200, 200));
+        assert_eq!(style.water(), Color::rgb(0, 0, 100));
+        assert_eq!(style.building(), Color::rgb(50, 50, 50));
+        assert_eq!(style.region_border(), Color::rgb(120, 120, 120));
+        // Larger roads stand out more from the land.
+        let [minor, ..] = style.road(RoadClass::Minor).to_rgba();
+        let [motorway, ..] = style.road(RoadClass::Motorway).to_rgba();
+        assert!(motorway > minor);
+        let set = style
+            .with_water(Color::rgb(1, 2, 3))
+            .with_green(Color::rgb(4, 5, 6))
+            .with_building(Color::rgb(7, 8, 9))
+            .with_region_border(Color::rgb(10, 11, 12))
+            .with_road(RoadClass::Rail, Color::rgb(13, 14, 15));
+        assert_eq!(set.water(), Color::rgb(1, 2, 3));
+        assert_eq!(set.green(), Color::rgb(4, 5, 6));
+        assert_eq!(set.building(), Color::rgb(7, 8, 9));
+        assert_eq!(set.region_border(), Color::rgb(10, 11, 12));
+        assert_eq!(set.road(RoadClass::Rail), Color::rgb(13, 14, 15));
+        assert_ne!(set, style);
+        // The sea set later still moves the water, unless it was set.
+        assert_eq!(
+            style.with_sea(Color::rgb(9, 9, 9)).water(),
+            Color::rgb(9, 9, 9)
+        );
+        assert_eq!(
+            set.with_sea(Color::rgb(9, 9, 9)).water(),
+            Color::rgb(1, 2, 3)
+        );
+        assert_eq!(
+            Color::rgb(0, 0, 0).mix(Color::rgba(255, 255, 255, 255), f32::NAN),
+            Color::rgb(0, 0, 0)
+        );
     }
 }

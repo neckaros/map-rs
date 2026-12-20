@@ -5,10 +5,14 @@
 //! the tile) and each line cut to it (Liang–Barsky), in `f64`: what reaches tiny-skia
 //! stays within a few pixels of the tile, at any zoom.
 
-// Without a built-in source, nothing draws a tile yet.
-#![cfg_attr(not(feature = "natural_earth"), allow(dead_code))]
+// Each source uses part of it: without both, the rest is unused.
+#![cfg_attr(
+    not(all(feature = "natural_earth", feature = "openfreemap")),
+    allow(dead_code)
+)]
 
-use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+pub(crate) use tiny_skia::FillRule;
+use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 use super::{Color, MAX_TILE_SIZE, Style, TileImage, TileRequest};
 use crate::tiles::TileError;
@@ -54,7 +58,9 @@ pub(crate) struct TilePainter {
     origin: Point,
     size: f64,
     style: Style,
-    /// Pixels around the tile still drawn: what a border's stroke reaches into it, at
+    /// Whether the background is opaque: then every pixel is.
+    opaque: bool,
+    /// Pixels around the tile still drawn: what the widest stroke reaches into it, at
     /// least [`MARGIN`].
     margin: f64,
     /// The tile in Mercator, grown by `margin`: shapes outside it are skipped.
@@ -69,8 +75,17 @@ pub(crate) struct TilePainter {
 }
 
 impl TilePainter {
-    /// A tile of the sea's colour.
+    /// A tile of the sea's colour, whose widest stroke is a border.
     pub fn new(request: &TileRequest) -> Result<TilePainter, TileError> {
+        Self::with_widest_stroke(request, request.style().border_width)
+    }
+
+    /// A tile of the sea's colour, whose widest stroke is `widest` pixels wide in a
+    /// tile shown at its own size: lines that far outside the tile are still drawn.
+    pub fn with_widest_stroke(
+        request: &TileRequest,
+        widest: f32,
+    ) -> Result<TilePainter, TileError> {
         let size = request.size();
         if size > MAX_TILE_SIZE {
             return Err(TileError::Failed(format!(
@@ -85,7 +100,7 @@ impl TilePainter {
         let count = f64::from(1u32 << id.zoom());
         let size = f64::from(size);
         let world = count * size;
-        let stroke = f64::from(style.border_width) * size / TILE_SIZE;
+        let stroke = f64::from(widest.max(0.)) * size / TILE_SIZE;
         let margin = MARGIN.max(stroke * STROKE_REACH + 1.);
         let reach = margin / world;
         let [x0, y0, x1, y1] = id.mercator_bounds();
@@ -95,6 +110,7 @@ impl TilePainter {
             origin: (f64::from(id.x()) * size, f64::from(id.y()) * size),
             size,
             style,
+            opaque: style.sea.to_rgba()[3] == 255,
             margin,
             cull: [x0 - reach, y0 - reach, x1 + reach, y1 + reach],
             points: Vec::new(),
@@ -104,24 +120,37 @@ impl TilePainter {
         })
     }
 
+    /// Paints the whole tile `color`, over what is drawn.
+    pub fn fill_background(&mut self, color: Color) {
+        self.pixmap.fill(skia(color));
+        self.opaque = color.to_rgba()[3] == 255;
+    }
+
     /// Fills `shapes` with the land's colour, even-odd.
     pub fn fill_land(&mut self, shapes: &[Shape]) {
-        let color = self.style.land;
-        if let Some(path) = self.path(shapes, true) {
-            let paint = paint(color);
-            self.pixmap.fill_path(
-                &path,
-                &paint,
-                FillRule::EvenOdd,
-                Transform::identity(),
-                None,
-            );
-        }
+        self.fill(shapes, self.style.land, FillRule::EvenOdd);
     }
 
     /// Strokes `shapes`' lines with the borders' colour and width.
     pub fn stroke_borders(&mut self, shapes: &[Shape]) {
-        let (color, width) = (self.style.border, self.style.border_width);
+        self.stroke(shapes, self.style.border, self.style.border_width);
+    }
+
+    /// Fills `shapes` with `color`: even-odd (holes are rings inside rings), or by
+    /// winding (holes turn the other way, and shapes over each other stay filled).
+    pub fn fill(&mut self, shapes: &[Shape], color: Color, rule: FillRule) {
+        if color.to_rgba()[3] == 0 {
+            return;
+        }
+        if let Some(path) = self.path(shapes, true) {
+            self.pixmap
+                .fill_path(&path, &paint(color), rule, Transform::identity(), None);
+        }
+    }
+
+    /// Strokes `shapes`' lines with `color`, `width` pixels wide in a tile shown at its
+    /// own size (wider on a larger tile).
+    pub fn stroke(&mut self, shapes: &[Shape], color: Color, width: f32) {
         if width <= 0. || color.to_rgba()[3] == 0 {
             return;
         }
@@ -138,8 +167,9 @@ impl TilePainter {
     /// The tile's pixels.
     pub fn finish(self) -> TileImage {
         let (width, height) = (self.pixmap.width(), self.pixmap.height());
-        // Drawn over an opaque sea, every pixel is opaque: premultiplied is the same.
-        let pixels = if self.style.sea.to_rgba()[3] == 255 {
+        // Drawn over an opaque background, every pixel is opaque: premultiplied is the
+        // same.
+        let pixels = if self.opaque {
             self.pixmap.take()
         } else {
             self.pixmap.take_demultiplied()
@@ -149,6 +179,7 @@ impl TilePainter {
             height,
             pixels,
             stand_in: false,
+            attribution: None,
         }
     }
 

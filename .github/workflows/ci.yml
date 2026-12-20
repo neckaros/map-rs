@@ -38,6 +38,8 @@ jobs:
         run: |
           cargo test --lib --no-default-features --locked
           cargo test --doc --no-default-features --locked
+      - name: Test OpenFreeMap without its HTTP client
+        run: cargo test --lib --no-default-features --features openfreemap --locked
 
   lint:
     name: Check & lint
@@ -60,10 +62,13 @@ jobs:
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Clippy without default features
         run: cargo clippy --all-targets --no-default-features --locked -- -D warnings
+      - name: Clippy of OpenFreeMap without its HTTP client
+        run: cargo clippy --all-targets --no-default-features --features openfreemap --locked -- -D warnings
       - name: Check docs
         run: |
           cargo doc --no-deps --all-features --locked
           cargo doc --no-deps --no-default-features --locked
+          cargo doc --no-deps --no-default-features --features openfreemap --locked
         env:
           RUSTDOCFLAGS: -D warnings
       - name: Verify package contents

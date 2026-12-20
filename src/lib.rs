@@ -12,6 +12,10 @@
 //!   [`Style`](render::Style) of its theme.
 //! - `natural_earth` (the default `natural_earth` feature): the land, borders and
 //!   place names of Natural Earth, built in, so the map works offline.
+//! - `openfreemap` (the `openfreemap` feature): OpenFreeMap's vector tiles
+//!   (OpenStreetMap data), fetched online, kept on disk, drawn in a quiet style in
+//!   the app's colours, with Natural Earth behind them for the tiles they cannot give;
+//!   the `ureq` feature adds the HTTP client built in, else the app gives its own.
 //! - [`labels`]: place names placed for a view, as data; the app writes them.
 //! - [`points`]: an app's weighted points on the map: where, how large, which one is
 //!   under the pointer.
@@ -47,6 +51,8 @@
 pub mod labels;
 #[cfg(feature = "natural_earth")]
 pub mod natural_earth;
+#[cfg(feature = "openfreemap")]
+pub mod openfreemap;
 pub mod points;
 pub mod render;
 pub mod tiles;

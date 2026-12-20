@@ -8,17 +8,29 @@ crate gives it, with its own toolkit. Nothing in it depends on a UI crate.
 - **`view`**: the `Viewport`, Web Mercator: pan, zoom on a point, fit an area, the
   area shown (poles at the edges), and the tiles a view needs (`z/x/y` at a whole
   zoom), each with where it sits on screen and its scale at fractional zooms.
-- **`tiles`**: `TileId` and the `TileSource` trait, which draws a tile. `Fallback`
-  puts a source in front of another, which draws the tiles the first has not, and
-  stands in (`TileImage::is_stand_in`) for those it cannot reach now.
+- **`tiles`**: `TileId` and the `TileSource` trait, which draws a tile (and can be
+  cancelled, and tells the credit its tiles need). `Fallback` puts a source in front
+  of another, which draws the tiles the first has not, and stands in
+  (`TileImage::is_stand_in`) for those it cannot reach now.
 - **`render`**: a tile drawn to RGBA pixels with [tiny-skia], at the size the app
   gives (256 × the screen's scale, sharp on HiDPI screens), in the `Style` of the
-  app's theme (sea, land, borders). Drawing is synchronous and thread-safe: run it
+  app's theme (sea, land, borders; water, green, buildings and roads for vector
+  tiles, derived from those unless set). Drawing is synchronous and thread-safe: run it
   off the UI thread.
 - **`natural_earth`** (default feature): the land, borders and place names of
   [Natural Earth] (public domain), built in, so the map works offline; three
   details picked by the zoom (`Detail::for_zoom`), each read the first time it is
   needed (`preload` reads them ahead).
+- **`openfreemap`** (feature, not default): the vector tiles of [OpenFreeMap]
+  (OpenStreetMap data, free, no key), fetched online, kept in a folder the app gives
+  (`DiskCache`, capped, the least recently used removed first), and drawn by the
+  crate in a quiet, light style like OpenFreeMap's Positron, in the app's colours:
+  water, parks and woods, buildings, roads by class, borders. Up to zoom 14, deeper
+  zooms drawn from the zoom 14 tile. `OpenFreeMap::new().with_natural_earth()` puts
+  Natural Earth behind it, for the tiles it cannot give.
+- **`ureq`** (feature, not default, turns on `openfreemap`): the HTTP client built
+  in, `UreqClient` (ureq over rustls, the system's certificates). Without it, the app
+  gives its own client (the `HttpClient` trait) and builds nothing of ureq or TLS.
 - **`labels`**: place names placed for a view, as data (text, kind, position,
   anchor): the most important first, none overlapping, inside the view. Text never
   becomes pixels in a tile: fonts and colours are the app's, which measures them.
@@ -48,6 +60,80 @@ let labels = natural_earth::labels(&view, |text, _kind| (text.len() as f32 * 7.,
 `cargo run --release --example render_tiles` writes a few tiles and two whole views
 to PNG files; `cargo run --release --example tile_times` measures the drawing.
 
+### OpenFreeMap
+
+With `features = ["ureq"]` (which turns on `openfreemap`):
+
+```rust
+use map_rs::openfreemap::{DiskCache, OpenFreeMap};
+use map_rs::render::TileRequest;
+use map_rs::tiles::{TileId, TileSource};
+
+let cache = DiskCache::open("cache/tiles", 512 << 20).unwrap(); // 512 MB at most
+let map = OpenFreeMap::builder().cache(cache).build().with_natural_earth();
+let paris = TileId::new(14, 8299, 5636).unwrap();
+// Off the UI thread: it may download the tile.
+let image = map.render(&TileRequest::new(paris, 512)).unwrap();
+if image.is_stand_in() {
+    // OpenFreeMap could not be reached: Natural Earth stood in. Ask again later.
+}
+if let Some(credit) = image.attribution() {
+    // Show `credit.text()` while the tile is on screen.
+}
+```
+
+- **Tile URLs** come from OpenFreeMap's TileJSON (`https://tiles.openfreemap.org/planet`),
+  read at the first tile, a day later, and when tiles fail (at most once a minute):
+  they name the version of the planet, which changes when OpenFreeMap rebuilds it.
+  The last one read is kept in the cache, by its URL, so an app started offline draws
+  the tiles it kept (and one reading another TileJSON never uses it). One read at a time, in the background when there is one to draw with
+  meanwhile; started offline with none kept, it is asked again once the network
+  may be back (5 s).
+- **Errors**: offline, a timeout or a server error is `TileError::Unavailable` (a
+  `Fallback` draws a stand-in, the app asks again later); a 404 or an empty tile is
+  `TileError::Missing` (Natural Earth draws it for good), but only once the TileJSON
+  was read in this run: from a TileJSON kept from an earlier run, or while it is read
+  again, the planet may be retired, so the tile is unavailable and asked again. A
+  tile kept on disk that
+  cannot be read is removed and downloaded again.
+- **Decoding** is the crate's own, small reader of Mapbox Vector Tiles: every read
+  checked, buffers grown only with what the tile holds, and a tile past 200,000
+  features, 200,000 keys and values or 2 million points refused while it is read
+  (layers not drawn count too), so a broken or hostile tile is an error, never a
+  crash or a huge allocation.
+- **Fetching** is blocking, at most 4 requests at a time, with timeouts, through the
+  `HttpClient` trait: the app's own (`OpenFreeMap::builder().client(...)`, the
+  `openfreemap` feature alone), or `UreqClient` with the `ureq` feature (rustls,
+  certificates checked by the system's verifier, gzip). On Android, that verifier
+  needs the app to initialize `rustls-platform-verifier`, or the app gives its own
+  client. The user agent is `map-rs/<version>`, nothing about the app or its user.
+- **Cancelling**: `TileSource::render_cancellable` takes a flag, checked before the
+  download, while waiting for a turn, before decoding and before drawing; a
+  cancelled drawing is `TileError::Cancelled`, which no fallback draws.
+- **Text** is never drawn in a tile. Names of streets and places from the tiles are
+  for a later version, as data, as Natural Earth's labels are.
+
+`cargo run --release --features ureq --example openfreemap_tiles` writes
+OpenFreeMap tiles and views to PNG files; `--example openfreemap_times` measures each
+step.
+
+#### Terms, credit and privacy
+
+OpenFreeMap is free to use, with no limit on map views. It asks for this credit,
+shown while its tiles are on screen: **OpenFreeMap © OpenMapTiles Data from
+OpenStreetMap** (the OpenMapTiles and OpenStreetMap parts are required by their
+licences). `openfreemap::ATTRIBUTION` holds it, each tile image drawn from
+OpenFreeMap carries it (`TileImage::attribution`), and `TileSource::attribution`
+gives a source's. Natural Earth needs none. The map data is OpenStreetMap's, under
+the [ODbL].
+
+Each tile request tells OpenFreeMap, and its CDN, which area is viewed, from the
+app's address (OpenFreeMap says it keeps no addresses in its access logs; see its
+[privacy policy]). Its [terms] let an app save areas for offline use only in downloads
+of at most 3,000 tiles and 50 MB, 4 requests at a time, with a user agent naming the
+app (`UreqClient::with_user_agent`); this crate only fetches the tiles it is asked to
+draw.
+
 ## Speed
 
 A Natural Earth tile takes well under a millisecond at most zooms (release build,
@@ -57,12 +143,29 @@ tile shows are drawn: shapes outside it are skipped, as are those smaller than a
 pixel, points are snapped to a quarter pixel of the world, and rings and lines are
 clipped to the tile (in `f64`, so the deepest zooms draw as well as the others).
 
+An OpenFreeMap tile at 512 pixels (release build, one thread, three places of 3 by 3
+tiles each per zoom), each step apart:
+
+| zoom | tile (KB) | download | read from the cache | decode | draw  |
+|-----:|----------:|---------:|--------------------:|-------:|------:|
+| 6    | 291       | 35 ms    | 0.4 ms              | 1.2 ms | 12 ms |
+| 8    | 211       | 33 ms    | 0.3 ms              | 1.4 ms | 17 ms |
+| 10   | 132       | 29 ms    | 0.5 ms              | 1.3 ms | 11 ms |
+| 12   | 113       | 28 ms    | 0.3 ms              | 1.2 ms | 6 ms  |
+| 14   | 376       | 30 ms    | 0.4 ms              | 2.3 ms | 17 ms |
+| 16   | (zoom 14) | -        | -                   | -      | 6 ms  |
+
+The download is from OpenFreeMap's CDN, near, the tile not yet kept; a tile decoded
+stays in memory for the tiles drawn from it (the 16 tiles of zoom 16 inside one of
+zoom 14). Drawing costs most in the anti-aliased strokes of long roads and in large
+natural areas; the slowest tiles take about 35 ms.
+
 Rust 1.88 or later.
 
 ## Later
 
-Online vector tiles (OpenFreeMap) are planned as another `TileSource`, with Natural
-Earth behind them in a `Fallback` for the tiles they cannot give.
+Names of streets and places from OpenFreeMap's tiles, as data (new defaulted
+methods of `TileSource`), written by the app as Natural Earth's labels are.
 
 ## Publishing
 
@@ -79,7 +182,9 @@ The code is licensed under either of
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
 - MIT license ([LICENSE-MIT](LICENSE-MIT))
 
-at your option. The Natural Earth data in `data/natural_earth` is public domain.
+at your option. The Natural Earth data in `data/natural_earth` is public domain. The
+tiles fetched from OpenFreeMap are OpenStreetMap data, under the [ODbL]; the crate
+holds none (its tests build their own tiles).
 
 Unless you explicitly state otherwise, any contribution intentionally submitted
 for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
@@ -87,3 +192,7 @@ dual licensed as above, without any additional terms or conditions.
 
 [tiny-skia]: https://crates.io/crates/tiny-skia
 [Natural Earth]: https://www.naturalearthdata.com/
+[OpenFreeMap]: https://openfreemap.org/
+[ODbL]: https://www.openstreetmap.org/copyright
+[privacy policy]: https://openfreemap.org/privacy/
+[terms]: https://openfreemap.org/tos/

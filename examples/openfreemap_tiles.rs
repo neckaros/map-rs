@@ -1,6 +1,7 @@
 //! Draws OpenFreeMap tiles and two whole views to PNG files, to check the output by
 //! eye: Paris at zooms 10, 14 and 16 (drawn from zoom 14, overzoomed), a coast, the
-//! dark style. Tiles are kept in `<out folder>/cache`.
+//! dark style. Prints the names each view would write, from its tiles and Natural
+//! Earth. Tiles are kept in `<out folder>/cache`.
 //!
 //! ```sh
 //! cargo run --release --features ureq --example openfreemap_tiles [out folder]
@@ -9,6 +10,8 @@
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
+use map_rs::labels::{self, TilePlaces};
+use map_rs::natural_earth;
 use map_rs::openfreemap::{DiskCache, OpenFreeMap};
 use map_rs::render::{Color, Style, TileImage, TileRequest};
 use map_rs::tiles::{TileId, TileSource};
@@ -88,9 +91,11 @@ fn stitch(
 ) -> Result<(), Box<dyn Error>> {
     let (width, height) = view.size();
     let mut canvas = Pixmap::new(width as u32, height as u32).ok_or("empty view")?;
+    let mut places: Vec<TilePlaces> = Vec::new();
     for tile in view.tiles() {
         let size = tile.size().round() as u32;
         let image = map.render(&TileRequest::new(tile.id(), size).with_style(style))?;
+        places.extend(image.places().cloned());
         let int_size = IntSize::from_wh(size, size).ok_or("empty tile")?;
         let pixmap = Pixmap::from_vec(image.into_rgba(), int_size).ok_or("not an image")?;
         let (x, y) = tile.origin();
@@ -104,5 +109,9 @@ fn stitch(
         );
     }
     canvas.save_png(path)?;
+    let names = labels::merge(&places, natural_earth::places());
+    let written = labels::place(view, names, |text, _| (text.len() as f32 * 7., 15.));
+    let written: Vec<&str> = written.iter().map(|label| label.text()).collect();
+    println!("{}: {}", path.display(), written.join(", "));
     Ok(())
 }

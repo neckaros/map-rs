@@ -172,9 +172,11 @@ fn parse_places(bytes: &[u8]) -> Option<Vec<Place>> {
         };
         let len = usize::from(reader.take(1)?[0]);
         let name = String::from_utf8_lossy(reader.take(len)?).into_owned();
+        // Its importance is the zoom it shows from, as a tile's places' is.
         places.push(
             Place::new(name, kind, lon, lat)
-                .with_zooms(min_zoom - LABEL_ZOOM_AHEAD, max_zoom - LABEL_ZOOM_AHEAD),
+                .with_zooms(min_zoom - LABEL_ZOOM_AHEAD, max_zoom - LABEL_ZOOM_AHEAD)
+                .with_importance(min_zoom - LABEL_ZOOM_AHEAD),
         );
     }
     Some(places)

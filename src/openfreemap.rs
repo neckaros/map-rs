@@ -76,9 +76,14 @@
 //!   and countries (not at sea). Water is drawn over green areas, so a lake in a
 //!   park shows. Farmland, rock, sand and protected areas (the `park` layer: national
 //!   parks and reserves, whole regions) stay the land's colour. Every colour derives
-//!   from the app's [`Style`](crate::render::Style). Text is never drawn in a tile:
-//!   names of streets and places come later, as data, as `natural_earth`'s labels
-//!   do.
+//!   from the app's [`Style`](crate::render::Style). Text is never drawn in a tile.
+//! - **Place names.** A tile drawn gives its places as data
+//!   ([`TileImage::places`](crate::render::TileImage::places)): the points of its
+//!   `place` layer (settlements, parts of cities, states) and `water_name` layer,
+//!   named in the [`language`](Builder::language) asked where they have such a name,
+//!   only those inside the tile's own area (a deeper tile than the data: inside its
+//!   own part of it), at most 4,096 a tile. [`labels::merge`](crate::labels::merge)
+//!   joins them to Natural Earth's.
 //! - **Cancelling.** [`TileSource::render_cancellable`] checks its flag before the
 //!   download, while it waits for its turn (to request, or for a tile another thread
 //!   loads), between the download and the decoding, before reading the TileJSON
@@ -118,6 +123,7 @@ pub use cache::DiskCache;
 pub use http::UreqClient;
 pub use http::{HttpClient, HttpResponse, USER_AGENT};
 
+use crate::labels::TilePlaces;
 use crate::render::{MAX_TILE_SIZE, TileImage, TileRequest};
 use crate::tiles::{Attribution, TileError, TileId, TileSource};
 use decode::Layers;
@@ -173,6 +179,7 @@ pub struct Builder {
     cache: Option<DiskCache>,
     tilejson_url: String,
     max_parallel: usize,
+    language: Option<String>,
 }
 
 impl fmt::Debug for Builder {
@@ -181,6 +188,7 @@ impl fmt::Debug for Builder {
             .field("cache", &self.cache)
             .field("tilejson_url", &self.tilejson_url)
             .field("max_parallel", &self.max_parallel)
+            .field("language", &self.language)
             .finish_non_exhaustive()
     }
 }
@@ -192,6 +200,7 @@ impl Default for Builder {
             cache: None,
             tilejson_url: TILEJSON_URL.to_owned(),
             max_parallel: MAX_PARALLEL,
+            language: None,
         }
     }
 }
@@ -224,6 +233,15 @@ impl Builder {
         self
     }
 
+    /// Names the places of the tiles in `language` (a code such as `fr`, read from
+    /// their `name:<language>`) where they have such a name, else in their own
+    /// language (`name`), as unless set. An empty code is no language.
+    pub fn language(mut self, language: impl Into<String>) -> Builder {
+        let language = language.into();
+        self.language = Some(language).filter(|language| !language.trim().is_empty());
+        self
+    }
+
     /// The source. It reads nothing yet: the TileJSON is read at the first tile.
     pub fn build(self) -> OpenFreeMap {
         // The TileJSON kept: used until a new one is read.
@@ -238,6 +256,7 @@ impl Builder {
                 client: self.client.unwrap_or_else(default_client),
                 cache: self.cache,
                 tilejson_url: self.tilejson_url,
+                language: self.language,
                 tilejson: Mutex::new(TileJsonState {
                     current: kept,
                     read_at: None,
@@ -362,7 +381,9 @@ impl TileSource for OpenFreeMap {
         if cancelled() {
             return Err(TileError::Cancelled);
         }
-        draw::draw(request, &layers).map(|image| image.with_attribution(ATTRIBUTION))
+        let places = TilePlaces::inside(request.id(), layers.places_in(request.id()));
+        draw::draw(request, &layers)
+            .map(|image| image.with_attribution(ATTRIBUTION).with_places(places))
     }
 
     fn attribution(&self) -> Option<Attribution> {
@@ -374,6 +395,8 @@ struct Inner {
     client: Box<dyn HttpClient>,
     cache: Option<DiskCache>,
     tilejson_url: String,
+    /// The language places are named in, where they have a name in it.
+    language: Option<String>,
     /// Never held across a request: a read of the TileJSON marks itself
     /// `refreshing`, and says when it ends through `tilejson_read`.
     tilejson: Mutex<TileJsonState>,
@@ -625,7 +648,7 @@ impl Inner {
         if let Some(cache) = &self.cache
             && let Some(bytes) = cache.get(url)
         {
-            match decode::decode(&bytes, data) {
+            match decode::decode(&bytes, data, self.language.as_deref()) {
                 Ok(layers) => return Ok(layers),
                 // Broken on disk: asked again from the network.
                 Err(_) => cache.remove(url),
@@ -639,7 +662,7 @@ impl Inner {
             }
             return Err(TileError::Cancelled);
         }
-        let layers = decode::decode(&bytes, data).map_err(|why| {
+        let layers = decode::decode(&bytes, data, self.language.as_deref()).map_err(|why| {
             TileError::Unavailable(format!("the tile {data} cannot be read: {why}"))
         })?;
         if let Some(cache) = &self.cache {
@@ -961,6 +984,65 @@ mod tests {
         let huge = TileRequest::new(TileId::new(16, 0, 0).unwrap(), MAX_TILE_SIZE).with_padding(1);
         assert!(matches!(map.render(&huge), Err(TileError::Failed(_))));
         assert_eq!(fake.calls().len(), calls);
+    }
+
+    /// A tile of places: one in each quarter, and one in the buffer.
+    fn places_tile() -> Vec<u8> {
+        let city = |name: &str, x, y| F::point(x, y).tag("class", "city").tag("name", name);
+        TileBuilder::new()
+            .layer("water", vec![F::polygon(&[(0, 0), (10, 0), (10, 10)])])
+            .layer(
+                "place",
+                vec![
+                    city("North west", 100, 100).tag("name:fr", "Nord-ouest"),
+                    city("North east", 3000, 100),
+                    city("South west", 100, 3000),
+                    city("South east", 3000, 3000),
+                    city("Buffer", 4200, 100),
+                ],
+            )
+            .build()
+    }
+
+    fn place_names(image: &TileImage) -> Vec<&str> {
+        let places = image.places().unwrap().places();
+        places.iter().map(|place| place.name()).collect()
+    }
+
+    #[test]
+    fn a_drawn_tile_gives_the_places_of_its_own_area() {
+        let fake = Fake::new("v1");
+        fake.tile(
+            "https://tiles.example/v1/14/8299/5636.pbf",
+            200,
+            places_tile(),
+        );
+        let map = source(&fake);
+        let image = map.render(&request(14, 8299, 5636)).unwrap();
+        assert_eq!(
+            image.places().unwrap().id(),
+            TileId::new(14, 8299, 5636).unwrap()
+        );
+        assert_eq!(
+            place_names(&image),
+            ["North west", "North east", "South west", "South east"]
+        );
+        // Deeper than the data: the places of its quarter only, from the same tile.
+        let quarter = map.render(&request(15, 2 * 8299 + 1, 2 * 5636)).unwrap();
+        assert_eq!(place_names(&quarter), ["North east"]);
+        let empty = map
+            .render(&request(16, 4 * 8299 + 1, 4 * 5636 + 1))
+            .unwrap();
+        assert_eq!(empty.places().map(|places| places.places().len()), Some(0));
+        assert_eq!(fake.calls().len(), 2);
+        // In another language where the place has a name in it.
+        let french = OpenFreeMap::builder()
+            .client(fake.clone())
+            .tilejson_url(TILEJSON)
+            .language("fr")
+            .build();
+        let image = french.render(&request(15, 2 * 8299, 2 * 5636)).unwrap();
+        assert_eq!(place_names(&image), ["Nord-ouest"]);
     }
 
     #[test]
@@ -1628,6 +1710,22 @@ mod tests {
         }
 
         #[test]
+        fn only_a_street_tile_gives_places() {
+            let fake = Fake::new("v1");
+            fake.tile("https://tiles.example/v1/3/4/2.pbf", 200, places_tile());
+            let map = source(&fake).with_natural_earth();
+            assert!(map.render(&request(3, 4, 2)).unwrap().places().is_some());
+            // Missing: Natural Earth's tile, its places Natural Earth's own.
+            assert_eq!(map.render(&request(3, 5, 2)).unwrap().places(), None);
+            // A stand-in.
+            let offline = Fake::new("v1");
+            offline.offline.store(true, Ordering::Relaxed);
+            let map = source(&offline).with_natural_earth();
+            let drawn = map.render(&request(3, 4, 2)).unwrap();
+            assert!(drawn.is_stand_in() && drawn.places().is_none());
+        }
+
+        #[test]
         fn a_tilejson_that_fails_brings_a_stand_in() {
             let fake = Arc::new(Fake::default());
             fake.tilejsons.lock().unwrap().push(b"<html>".to_vec());
@@ -1655,5 +1753,8 @@ mod tests {
             .filter(|&(x, y)| image.pixel(x, y) != Some(land))
             .count();
         assert!(other > 512 * 512 / 10, "{other}");
+        // And names its places.
+        let places = image.places().map_or(0, |places| places.places().len());
+        assert!(places > 0, "{places}");
     }
 }

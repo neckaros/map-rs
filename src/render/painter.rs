@@ -211,6 +211,7 @@ impl TilePainter {
             pixels,
             stand_in: false,
             attribution: None,
+            places: None,
         }
     }
 

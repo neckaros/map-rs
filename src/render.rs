@@ -12,6 +12,7 @@
 
 use std::hash::{Hash, Hasher};
 
+use crate::labels::TilePlaces;
 use crate::tiles::{Attribution, TileId};
 
 mod painter;
@@ -402,6 +403,7 @@ pub struct TileImage {
     pixels: Vec<u8>,
     stand_in: bool,
     attribution: Option<Attribution>,
+    places: Option<TilePlaces>,
 }
 
 impl std::fmt::Debug for TileImage {
@@ -411,6 +413,7 @@ impl std::fmt::Debug for TileImage {
             .field("height", &self.height)
             .field("stand_in", &self.stand_in)
             .field("attribution", &self.attribution)
+            .field("places", &self.places.as_ref().map(|p| p.places().len()))
             .finish_non_exhaustive()
     }
 }
@@ -430,7 +433,25 @@ impl TileImage {
             pixels: rgba,
             stand_in: false,
             attribution: None,
+            places: None,
         })
+    }
+
+    /// The image with the places of its tile, as data: names the app writes over the
+    /// map (see [`labels::merge`](crate::labels::merge)).
+    pub fn with_places(mut self, places: TilePlaces) -> TileImage {
+        self.places = Some(places);
+        self
+    }
+
+    /// The places of its tile, inside its own area, when its source gives them
+    /// (OpenFreeMap does, Natural Earth does not: its names are
+    /// `natural_earth::places`); `None` for a
+    /// stand-in. Take them before the pixels
+    /// ([`into_rgba`](TileImage::into_rgba)), and hand those of the tiles shown to
+    /// [`labels::merge`](crate::labels::merge).
+    pub fn places(&self) -> Option<&TilePlaces> {
+        self.places.as_ref()
     }
 
     /// The image with the credit its source asks to show while it is on screen.
@@ -449,11 +470,12 @@ impl TileImage {
     /// The image marked as a stand-in: drawn by another source than the one asked,
     /// which could not give the tile for now (offline, say). Show it, but ask for the
     /// tile again later rather than keeping it for good. A [`Fallback`] marks the
-    /// images its second source draws for that reason.
+    /// images its second source draws for that reason. A stand-in gives no places.
     ///
     /// [`Fallback`]: crate::tiles::Fallback
     pub fn into_stand_in(mut self) -> TileImage {
         self.stand_in = true;
+        self.places = None;
         self
     }
 

@@ -41,6 +41,15 @@ fn path(points: &[(i32, i32)], cursor: &mut (i32, i32), out: &mut Vec<u32>) {
 
 impl Feature {
     /// A line through `points`, in tile units.
+    pub fn point(x: i32, y: i32) -> Feature {
+        Feature {
+            kind: 1,
+            geometry: vec![command(1, 1), zigzag(x), zigzag(y)],
+            tags: Vec::new(),
+            raw_tags: None,
+        }
+    }
+
     pub fn line(points: &[(i32, i32)]) -> Feature {
         let mut geometry = Vec::new();
         path(points, &mut (0, 0), &mut geometry);
@@ -76,7 +85,7 @@ impl Feature {
         }
     }
 
-    /// A feature of `kind` (2 a line, 3 a polygon) whose geometry is `commands`,
+    /// A feature of `kind` (1 a point, 2 a line, 3 a polygon) whose geometry is `commands`,
     /// as given.
     pub fn raw(kind: u32, commands: Vec<u32>) -> Feature {
         Feature {

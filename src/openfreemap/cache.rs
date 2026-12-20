@@ -14,15 +14,20 @@ const EXTENSION: &str = "mvt";
 /// The extension of a file being written, renamed when whole.
 const PARTIAL: &str = "part";
 
-/// File names longer than this end with a hash of the key instead.
-const MAX_NAME: usize = 160;
+/// The length of a file name's hash, in hex digits (128 bits).
+const HASH_DIGITS: usize = 32;
 
 /// A folder of downloaded tiles: at most `max_bytes` of them, the least recently used
 /// removed first when a new one would pass the cap.
 ///
 /// Keys are the tiles' URLs. OpenFreeMap's URLs name the version of the planet they
 /// come from, so a tile kept never goes out of date: a new version has new URLs, and
-/// the tiles of the old one go as the least recently used.
+/// the tiles of the old one go as the least recently used. A tile's file is named by
+/// a 128-bit hash of its key, in lowercase hex: short, the same on every system and
+/// in every version.
+///
+/// The folder is the cache's: a `.mvt` file there not named so is removed at
+/// opening.
 ///
 /// It is shared between the threads drawing tiles: a file is published, read and
 /// removed under the lock of the index, so the index always says what the folder
@@ -100,8 +105,8 @@ impl Index {
 
 impl DiskCache {
     /// The cache in `dir`, made if missing, holding at most `max_bytes`: the files
-    /// there are counted (the oldest removed if they pass the cap) and files left
-    /// half written are removed.
+    /// there are counted (the oldest removed if they pass the cap); files left half
+    /// written, and tiles not named as this version names them, are removed.
     pub fn open(dir: impl Into<PathBuf>, max_bytes: u64) -> io::Result<DiskCache> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
@@ -121,6 +126,11 @@ impl DiskCache {
                 continue;
             };
             if !metadata.is_file() {
+                continue;
+            }
+            if !is_file_name(&name.to_string_lossy()) {
+                // Named another way, as before 0.2: never asked for again.
+                let _ = fs::remove_file(&path);
                 continue;
             }
             let used = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -243,29 +253,27 @@ impl DiskCache {
     }
 }
 
-/// The file kept for `key`: its letters, digits, dots and dashes as they are, every
-/// other byte as `_` and two hex digits, so two keys never share a file. A long key
-/// is cut, a hash of it at the end.
+/// The file kept for `key`: a 128-bit FNV-1a hash of it in lowercase hex, the same in
+/// every run and every Rust version, then the extension.
 fn file_name(key: &str) -> String {
-    let mut name = String::with_capacity(key.len() + 8);
-    for byte in key.bytes() {
-        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.' {
-            name.push(char::from(byte));
-        } else {
-            name.push_str(&format!("_{byte:02X}"));
-        }
-    }
-    if name.len() > MAX_NAME {
-        // FNV-1a: the same in every run and every Rust version.
-        let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
-        name.truncate(MAX_NAME - 17);
-        name.push_str(&format!("-{hash:016x}"));
-    }
-    name.push('.');
-    name.push_str(EXTENSION);
-    name
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let hash = key.bytes().fold(OFFSET, |hash, byte| {
+        (hash ^ u128::from(byte)).wrapping_mul(PRIME)
+    });
+    format!("{hash:032x}.{EXTENSION}")
+}
+
+/// Whether `name` is the name of a file kept, as [`file_name`] makes them.
+fn is_file_name(name: &str) -> bool {
+    name.strip_suffix(EXTENSION)
+        .and_then(|stem| stem.strip_suffix('.'))
+        .is_some_and(|hash| {
+            hash.len() == HASH_DIGITS
+                && hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
 }
 
 #[cfg(test)]
@@ -274,18 +282,52 @@ mod tests {
     use crate::openfreemap::testing::TempDir;
 
     #[test]
-    fn keys_become_distinct_file_names() {
-        assert_eq!(file_name("a/b_c"), "a_2Fb_5Fc.mvt");
-        assert_ne!(file_name("a/b_c"), file_name("a_b/c"));
+    fn keys_become_short_lowercase_hashes() {
+        // The same in every run and every version: a cache kept is found again.
+        assert_eq!(file_name(""), "6c62272e07bb014262b821756295c58d.mvt");
         let url = "https://tiles.openfreemap.org/planet/20261214_190122_pt/14/8299/5636.pbf";
-        assert_eq!(
-            file_name(url),
-            "https_3A_2F_2Ftiles.openfreemap.org_2Fplanet_2F20261214_5F190122_5Fpt_2F14_2F8299_2F5636.pbf.mvt"
+        let name = file_name(url);
+        assert_eq!(name, "0a36c348bf8324f29d91f64efe469d22.mvt");
+        // FNV-1a's own test value.
+        assert_eq!(file_name("a"), "d228cb696f1a8caf78912b704e4a8964.mvt");
+        assert!(is_file_name(&name));
+        assert_eq!(name, name.to_ascii_lowercase());
+        // Keys differing only by case or by a byte get files of their own.
+        assert_ne!(file_name("a/B"), file_name("a/b"));
+        assert_ne!(file_name("a/b_c"), file_name("a_b/c"));
+        assert_eq!(file_name(&"x".repeat(4000)).len(), HASH_DIGITS + 4);
+        assert_ne!(file_name(&"x".repeat(400)), file_name(&"x".repeat(401)));
+        // Reserved names on some systems never come out.
+        assert!(is_file_name(&file_name("CON")));
+        assert!(!is_file_name("CON.mvt"));
+        assert!(!is_file_name("6C62272E07BB014262B821756295C58D.mvt"));
+        assert!(!is_file_name("6c62272e07bb014262b821756295c58d.part"));
+    }
+
+    #[test]
+    fn files_named_another_way_are_removed_never_counted() {
+        let dir = TempDir::new("old-names");
+        fs::create_dir_all(&dir.0).unwrap();
+        // A tile named as the drafts of 0.2 did, and a file that is not a tile.
+        fs::write(
+            dir.0.join("https_3A_2F_2Ftiles.example_2F1.pbf.mvt"),
+            [0; 100],
+        )
+        .unwrap();
+        fs::write(dir.0.join("notes.txt"), b"mine").unwrap();
+        let cache = DiskCache::open(&dir.0, 1000).unwrap();
+        assert_eq!(cache.size(), 0);
+        assert!(
+            !dir.0
+                .join("https_3A_2F_2Ftiles.example_2F1.pbf.mvt")
+                .exists()
         );
-        let long = "x".repeat(400);
-        let name = file_name(&long);
-        assert!(name.len() <= MAX_NAME + 4);
-        assert_ne!(name, file_name(&"x".repeat(401)));
+        assert!(dir.0.join("notes.txt").exists());
+        cache.put("https://tiles.example/1.pbf", &[1; 10]);
+        drop(cache);
+        let cache = DiskCache::open(&dir.0, 1000).unwrap();
+        assert_eq!(cache.size(), 10);
+        assert_eq!(cache.get("https://tiles.example/1.pbf"), Some(vec![1; 10]));
     }
 
     #[test]

@@ -47,7 +47,10 @@
 //! - **Errors.** No answer (offline, a timeout) or an error of the server is
 //!   [`TileError::Unavailable`]: a [`Fallback`](crate::tiles::Fallback) draws a
 //!   stand-in, and the app asks again later. A 404 or an empty tile is
-//!   [`TileError::Missing`]: the fallback draws the tile for good. After a request
+//!   [`TileError::Missing`]: the fallback draws the tile for good; but only from a
+//!   TileJSON read in this run, none being read again: from one kept on disk and not
+//!   read yet, or while it is read again, the planet may be retired, and the tile is
+//!   unavailable (asked again once the TileJSON is read). After a request
 //!   found no answer, tiles not kept on disk are unavailable at once for 5 s,
 //!   without waiting for the network again.
 //! - **Decoding** is the crate's own reader of Mapbox Vector Tiles: every read is
@@ -348,10 +351,10 @@ impl TileSource for OpenFreeMap {
                 // The planet may have moved on: read the TileJSON again, and ask its
                 // tile if it says anything new (new URLs, another deepest zoom).
                 match inner.tilejson(Some(&tilejson)) {
-                    Ok(newer) if *newer != *tilejson => {
-                        inner.layers(&newer, request.id(), &cancelled)?
-                    }
-                    _ => return Err(error),
+                    Ok(newer) if *newer != *tilejson => inner
+                        .layers(&newer, request.id(), &cancelled)
+                        .map_err(|error| inner.unless_settled(error, &newer))?,
+                    _ => return Err(inner.unless_settled(error, &tilejson)),
                 }
             }
             found => found?,
@@ -557,6 +560,24 @@ impl Inner {
         drop(state);
         self.tilejson_read.notify_all();
         result
+    }
+
+    /// `error`, unless it says a tile is missing while `tilejson` may be out of date:
+    /// kept from an earlier run and not read again yet, or being read again. Such a
+    /// tile may be in a newer planet (OpenFreeMap retires old ones), so it is
+    /// unavailable, asked again later, never missing for good.
+    fn unless_settled(&self, error: TileError, tilejson: &TileJson) -> TileError {
+        if error != TileError::Missing {
+            return error;
+        }
+        let state = lock(&self.tilejson);
+        let settled = !state.refreshing
+            && state.read_at.is_some()
+            && state.current.as_deref() == Some(tilejson);
+        if settled {
+            return error;
+        }
+        TileError::Unavailable("OpenFreeMap's tile URLs may be out of date: read again".into())
     }
 
     /// Whether requests are unavailable at once, a request having found no answer
@@ -1299,6 +1320,80 @@ mod tests {
             back.tile_url_template().as_deref(),
             Some("https://tiles.example/v1/{z}/{x}/{y}.pbf")
         );
+    }
+
+    /// A client whose TileJSON requests wait until released, saying when each starts;
+    /// the tiles answered at once.
+    struct SlowTileJson {
+        fake: Arc<Fake>,
+        started: Mutex<std::sync::mpsc::Sender<()>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl HttpClient for SlowTileJson {
+        fn get(&self, url: &str) -> Result<HttpResponse, String> {
+            if url == TILEJSON {
+                let _ = self.started.lock().unwrap().send(());
+                let _ = self.release.lock().unwrap().recv();
+            }
+            self.fake.get(url)
+        }
+    }
+
+    #[test]
+    fn a_tile_missing_from_a_kept_planet_is_unavailable_until_the_tilejson_is_read() {
+        let dir = TempDir::new("retired-planet");
+        let cache = DiskCache::open(&dir.0, 1 << 20).unwrap();
+        // Kept from an earlier run: v1, since retired. The TileJSON now says v2.
+        cache.write_pinned(&tilejson_file(TILEJSON), &tilejson("v1"));
+        let fake = Fake::new("v2");
+        fake.tile("https://tiles.example/v2/3/4/2.pbf", 200, water_tile());
+        let (started, starts) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let map = OpenFreeMap::builder()
+            .client(SlowTileJson {
+                fake: fake.clone(),
+                started: Mutex::new(started),
+                release: Mutex::new(released),
+            })
+            .tilejson_url(TILEJSON)
+            .cache(cache)
+            .build();
+        // v1's tile is gone (404) while the TileJSON is read again: unavailable, so
+        // a fallback's stand-in is asked again, never drawn for good.
+        assert!(matches!(
+            map.render(&request(3, 4, 2)),
+            Err(TileError::Unavailable(_))
+        ));
+        starts.recv().unwrap();
+        release.send(()).unwrap();
+        wait_for_refresh(&map);
+        // Read: v2 has it.
+        let image = map.render(&request(3, 4, 2)).unwrap();
+        assert_eq!(image.pixel(10, 32), Some(WATER));
+        // A tile v2 has not, the TileJSON just read: missing for good.
+        assert_eq!(map.render(&request(3, 4, 3)), Err(TileError::Missing));
+    }
+
+    #[test]
+    fn a_tile_missing_from_a_kept_tilejson_that_cannot_be_read_again_is_unavailable() {
+        let dir = TempDir::new("kept-unread");
+        let cache = DiskCache::open(&dir.0, 1 << 20).unwrap();
+        cache.write_pinned(&tilejson_file(TILEJSON), &tilejson("v1"));
+        // The TileJSON answers garbage; the tiles answer 404.
+        let fake = Arc::new(Fake::default());
+        fake.tilejsons.lock().unwrap().push(b"<html>".to_vec());
+        let map = OpenFreeMap::builder()
+            .client(fake.clone())
+            .tilejson_url(TILEJSON)
+            .cache(cache)
+            .build();
+        map.inner.tilejson(None).unwrap();
+        wait_for_refresh(&map);
+        assert!(matches!(
+            map.render(&request(3, 4, 2)),
+            Err(TileError::Unavailable(_))
+        ));
     }
 
     #[test]

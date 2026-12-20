@@ -91,7 +91,10 @@ if let Some(credit) = image.attribution() {
   may be back (5 s).
 - **Errors**: offline, a timeout or a server error is `TileError::Unavailable` (a
   `Fallback` draws a stand-in, the app asks again later); a 404 or an empty tile is
-  `TileError::Missing` (Natural Earth draws it for good). A tile kept on disk that
+  `TileError::Missing` (Natural Earth draws it for good), but only once the TileJSON
+  was read in this run: from a TileJSON kept from an earlier run, or while it is read
+  again, the planet may be retired, so the tile is unavailable and asked again. A
+  tile kept on disk that
   cannot be read is removed and downloaded again.
 - **Decoding** is the crate's own, small reader of Mapbox Vector Tiles: every read
   checked, buffers grown only with what the tile holds, and a tile past 200,000

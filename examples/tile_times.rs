@@ -1,5 +1,6 @@
 //! Measures how long Natural Earth tiles take to draw at each zoom, over a few
-//! places, at 256 and 512 pixels.
+//! places, at 256 and 512 pixels, then how long merging the places of 40 tiles with
+//! Natural Earth's takes, and placing them.
 //!
 //! ```sh
 //! cargo run --release --example tile_times
@@ -7,6 +8,7 @@
 
 use std::time::{Duration, Instant};
 
+use map_rs::labels::{self, LabelKind, Place, TilePlaces};
 use map_rs::natural_earth::{self, NaturalEarth};
 use map_rs::render::{Style, TileRequest};
 use map_rs::tiles::TileSource;
@@ -54,5 +56,54 @@ fn main() {
                 times.len()
             );
         }
+    }
+    merge_times();
+}
+
+/// Merges the places of the 40 tiles of a view (150 places each, as a busy
+/// OpenFreeMap tile) with all of Natural Earth's, and places them.
+fn merge_times() {
+    println!("zoom  tiles  places  merge ms  place ms");
+    for zoom in [6u8, 8, 12] {
+        let mut view = Viewport::new(2048., 1280.);
+        view.fit([2.35, 46.5, 2.35, 46.5], f64::from(zoom));
+        let tiles: Vec<TilePlaces> = view
+            .tiles_at(zoom)
+            .into_iter()
+            .take(40)
+            .map(|tile| {
+                let [x0, y0, x1, y1] = tile.id().mercator_bounds();
+                let places = (0..150)
+                    .map(|i| {
+                        let (fx, fy) = (f64::from(i % 15) / 15., f64::from(i / 15) / 10.);
+                        let (lon, lat) =
+                            map_rs::view::unproject(x0 + (x1 - x0) * fx, y0 + (y1 - y0) * fy);
+                        Place::new(format!("Town {i}"), LabelKind::Town, lon, lat)
+                            .with_importance(8. + i as f32 / 1000.)
+                    })
+                    .collect();
+                TilePlaces::new(tile.id(), places)
+            })
+            .collect();
+        let runs = 200;
+        let start = Instant::now();
+        let mut merged = Vec::new();
+        for _ in 0..runs {
+            merged = labels::merge(&tiles, natural_earth::places());
+        }
+        let merge_ms = start.elapsed().as_secs_f64() * 1e3 / f64::from(runs);
+        let start = Instant::now();
+        for _ in 0..runs {
+            let placed = labels::place(&view, merged.iter().copied(), |text, _| {
+                (text.len() as f32 * 7., 15.)
+            });
+            assert!(!placed.is_empty());
+        }
+        let place_ms = start.elapsed().as_secs_f64() * 1e3 / f64::from(runs);
+        println!(
+            "{zoom:>4}  {:>5}  {:>6}  {merge_ms:>8.3}  {place_ms:>8.3}",
+            tiles.len(),
+            merged.len()
+        );
     }
 }

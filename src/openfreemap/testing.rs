@@ -14,6 +14,11 @@ pub(crate) struct Feature {
 enum TagValue {
     Str(String),
     Int(i64),
+    Float(f32),
+    Double(f64),
+    Bool(bool),
+    /// A text's field holding these bytes, UTF-8 or not.
+    Bytes(Vec<u8>),
 }
 
 fn command(id: u32, count: u32) -> u32 {
@@ -40,7 +45,7 @@ fn path(points: &[(i32, i32)], cursor: &mut (i32, i32), out: &mut Vec<u32>) {
 }
 
 impl Feature {
-    /// A line through `points`, in tile units.
+    /// A point at `x`, `y`, in tile units.
     pub fn point(x: i32, y: i32) -> Feature {
         Feature {
             kind: 1,
@@ -50,6 +55,7 @@ impl Feature {
         }
     }
 
+    /// A line through `points`, in tile units.
     pub fn line(points: &[(i32, i32)]) -> Feature {
         let mut geometry = Vec::new();
         path(points, &mut (0, 0), &mut geometry);
@@ -113,6 +119,31 @@ impl Feature {
         self.tags.push((key.into(), TagValue::Int(value)));
         self
     }
+
+    /// The feature with a number property written as a 32-bit float.
+    pub fn float(mut self, key: &str, value: f32) -> Feature {
+        self.tags.push((key.into(), TagValue::Float(value)));
+        self
+    }
+
+    /// The feature with a number property written as a 64-bit float.
+    pub fn double(mut self, key: &str, value: f64) -> Feature {
+        self.tags.push((key.into(), TagValue::Double(value)));
+        self
+    }
+
+    /// The feature with a boolean property.
+    pub fn boolean(mut self, key: &str, value: bool) -> Feature {
+        self.tags.push((key.into(), TagValue::Bool(value)));
+        self
+    }
+
+    /// The feature with a text property of these bytes, UTF-8 or not.
+    pub fn bytes(mut self, key: &str, value: &[u8]) -> Feature {
+        self.tags
+            .push((key.into(), TagValue::Bytes(value.to_vec())));
+        self
+    }
 }
 
 /// A Mapbox Vector Tile, built layer by layer, in protobuf.
@@ -153,7 +184,17 @@ impl TileBuilder {
     }
 
     /// The tile with a layer `name` of `features`, its extent 4096.
-    pub fn layer(mut self, name: &str, features: Vec<Feature>) -> TileBuilder {
+    pub fn layer(self, name: &str, features: Vec<Feature>) -> TileBuilder {
+        self.layer_with_extent(name, 4096, features)
+    }
+
+    /// The tile with a layer `name` of `features`, its extent `extent`.
+    pub fn layer_with_extent(
+        mut self,
+        name: &str,
+        extent: u32,
+        features: Vec<Feature>,
+    ) -> TileBuilder {
         let mut layer = Vec::new();
         key(15, 0, &mut layer);
         varint(2, &mut layer);
@@ -173,6 +214,19 @@ impl TileBuilder {
                         key(4, 0, &mut encoded);
                         varint(*n as u64, &mut encoded);
                     }
+                    TagValue::Float(n) => {
+                        key(2, 5, &mut encoded);
+                        encoded.extend_from_slice(&n.to_le_bytes());
+                    }
+                    TagValue::Double(n) => {
+                        key(3, 1, &mut encoded);
+                        encoded.extend_from_slice(&n.to_le_bytes());
+                    }
+                    TagValue::Bool(b) => {
+                        key(7, 0, &mut encoded);
+                        varint(u64::from(*b), &mut encoded);
+                    }
+                    TagValue::Bytes(bytes) => bytes_field(1, bytes, &mut encoded),
                 }
                 values.push(encoded);
                 tags.extend([key_index as u32, values.len() as u32 - 1]);
@@ -191,7 +245,7 @@ impl TileBuilder {
             bytes_field(4, value, &mut layer);
         }
         key(5, 0, &mut layer);
-        varint(4096, &mut layer);
+        varint(u64::from(extent), &mut layer);
         bytes_field(3, &layer, &mut self.bytes);
         self
     }

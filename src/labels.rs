@@ -123,9 +123,12 @@ impl Place {
 
     /// The place with another importance: [`merge`] puts the places in order of it,
     /// the lowest first, which [`place`] writes first. It reads as the zoom from which
-    /// the place is worth naming: a Natural Earth place's is the zoom it shows from, a
-    /// tile's from its kind (a city 5, a town 8, a village 11, a neighbourhood 13.5,
-    /// a sea 3, a lake 9), then its rank in the tile. Not a number counts as 0.
+    /// the place is worth naming: a Natural Earth place's is the zoom it shows from
+    /// (New York 0.7, Lyon 3.7, Hartford 5). A tile's comes from its rank in the tile:
+    /// a city's as Natural Earth's (rank 1 is 1, rank 4 is 3.25, the smallest end near
+    /// 6.5); another place's is its class (a state 4, a town 8, a village 11, a
+    /// neighbourhood 13.5, an ocean 1, a sea 3, a lake 9) plus less than 0.5 for its
+    /// rank. Not a number counts as 0.
     pub fn with_importance(mut self, importance: f32) -> Place {
         self.importance = if importance.is_nan() { 0. } else { importance };
         self

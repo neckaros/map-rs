@@ -3,7 +3,7 @@
 //! dark style. Tiles are kept in `<out folder>/cache`.
 //!
 //! ```sh
-//! cargo run --release --features openfreemap --example openfreemap_tiles [out folder]
+//! cargo run --release --features ureq --example openfreemap_tiles [out folder]
 //! ```
 
 use std::error::Error;

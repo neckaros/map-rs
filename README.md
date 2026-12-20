@@ -28,6 +28,9 @@ crate gives it, with its own toolkit. Nothing in it depends on a UI crate.
   water, parks and woods, buildings, roads by class, borders. Up to zoom 14, deeper
   zooms drawn from the zoom 14 tile. `OpenFreeMap::new().with_natural_earth()` puts
   Natural Earth behind it, for the tiles it cannot give.
+- **`ureq`** (feature, not default, turns on `openfreemap`): the HTTP client built
+  in, `UreqClient` (ureq over rustls, the system's certificates). Without it, the app
+  gives its own client (the `HttpClient` trait) and builds nothing of ureq or TLS.
 - **`labels`**: place names placed for a view, as data (text, kind, position,
   anchor): the most important first, none overlapping, inside the view. Text never
   becomes pixels in a tile: fonts and colours are the app's, which measures them.
@@ -58,6 +61,8 @@ let labels = natural_earth::labels(&view, |text, _kind| (text.len() as f32 * 7.,
 to PNG files; `cargo run --release --example tile_times` measures the drawing.
 
 ### OpenFreeMap
+
+With `features = ["ureq"]` (which turns on `openfreemap`):
 
 ```rust
 use map_rs::openfreemap::{DiskCache, OpenFreeMap};
@@ -93,15 +98,18 @@ if let Some(credit) = image.attribution() {
   features or 2 million points refused, so a broken or hostile tile is an error,
   never a crash or a huge allocation.
 - **Fetching** is blocking, at most 4 requests at a time, with timeouts, through the
-  `HttpClient` trait: `UreqClient` (rustls, gzip) unless the app gives its own. The
-  user agent is `map-rs/<version>`, nothing about the app or its user.
+  `HttpClient` trait: the app's own (`OpenFreeMap::builder().client(...)`, the
+  `openfreemap` feature alone), or `UreqClient` with the `ureq` feature (rustls,
+  certificates checked by the system's verifier, gzip). On Android, that verifier
+  needs the app to initialize `rustls-platform-verifier`, or the app gives its own
+  client. The user agent is `map-rs/<version>`, nothing about the app or its user.
 - **Cancelling**: `TileSource::render_cancellable` takes a flag, checked before the
   download, while waiting for a turn, before decoding and before drawing; a
   cancelled drawing is `TileError::Cancelled`, which no fallback draws.
 - **Text** is never drawn in a tile. Names of streets and places from the tiles are
   for a later version, as data, as Natural Earth's labels are.
 
-`cargo run --release --features openfreemap --example openfreemap_tiles` writes
+`cargo run --release --features ureq --example openfreemap_tiles` writes
 OpenFreeMap tiles and views to PNG files; `--example openfreemap_times` measures each
 step.
 

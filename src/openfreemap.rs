@@ -6,8 +6,11 @@
 //! Mapbox Vector Tiles up to zoom 14; a deeper tile is drawn from the zoom 14 tile
 //! holding it, scaled up (overzoomed), so streets stay sharp at any zoom.
 //!
+//! With the `ureq` feature, the HTTP client is built in; without it, the app gives
+//! its own ([`Builder::client`]).
+//!
 //! ```no_run
-//! # #[cfg(feature = "natural_earth")] {
+//! # #[cfg(all(feature = "natural_earth", feature = "ureq"))] {
 //! use map_rs::openfreemap::{DiskCache, OpenFreeMap};
 //! use map_rs::render::TileRequest;
 //! use map_rs::tiles::{TileId, TileSource};
@@ -51,8 +54,9 @@
 //!   features or 2 million points is refused: a broken or hostile tile (from the
 //!   network or a file changed on disk) is an error, never a panic or a huge
 //!   allocation.
-//! - **Fetching** is blocking ([`HttpClient`]; [`UreqClient`] unless the app gives its
-//!   own), at most 4 requests at a time, with timeouts. Its user agent is
+//! - **Fetching** is blocking ([`HttpClient`]: the app's own, or `UreqClient` with the
+//!   `ureq` feature, rustls with the system's certificates), at most 4
+//!   requests at a time, with timeouts. Its user agent is
 //!   [`USER_AGENT`], `map-rs/<version>`, nothing about the app or its user.
 //! - **Caching.** A [`DiskCache`], if the app gives one, keeps the tiles downloaded,
 //!   keyed by URL: a URL names its planet, so a tile kept never changes; a tile kept
@@ -87,7 +91,7 @@
 //! address; OpenFreeMap says it keeps no addresses in its access logs. Its terms let
 //! an app save areas for offline use only in downloads of at most 3,000 tiles and
 //! 50 MB, 4 requests at a time, with a user agent naming the app
-//! ([`UreqClient::with_user_agent`]): this source only fetches the tiles it is asked
+//! (`UreqClient::with_user_agent`): this source only fetches the tiles it is asked
 //! to draw.
 
 mod cache;
@@ -105,7 +109,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 pub use cache::DiskCache;
-pub use http::{HttpClient, HttpResponse, USER_AGENT, UreqClient};
+#[cfg(feature = "ureq")]
+pub use http::UreqClient;
+pub use http::{HttpClient, HttpResponse, USER_AGENT};
 
 use crate::render::{MAX_TILE_SIZE, TileImage, TileRequest};
 use crate::tiles::{Attribution, TileError, TileId, TileSource};
@@ -183,7 +189,9 @@ impl Default for Builder {
 }
 
 impl Builder {
-    /// Fetches with `client` rather than a [`UreqClient`].
+    /// Fetches with `client` rather than the client built in (`UreqClient`, with the
+    /// `ureq` feature). Without that feature, a source built with no client fails
+    /// every request: the app gives one.
     pub fn client(mut self, client: impl HttpClient + 'static) -> Builder {
         self.client = Some(Box::new(client));
         self
@@ -219,7 +227,7 @@ impl Builder {
             .map(Arc::new);
         OpenFreeMap {
             inner: Arc::new(Inner {
-                client: self.client.unwrap_or_else(|| Box::new(UreqClient::new())),
+                client: self.client.unwrap_or_else(default_client),
                 cache: self.cache,
                 tilejson_url: self.tilejson_url,
                 tilejson: Mutex::new(TileJsonState {
@@ -241,6 +249,15 @@ impl Builder {
     }
 }
 
+/// The client of a source built with none.
+fn default_client() -> Box<dyn HttpClient> {
+    #[cfg(feature = "ureq")]
+    return Box::new(UreqClient::new());
+    #[cfg(not(feature = "ureq"))]
+    return Box::new(http::NoClient);
+}
+
+#[cfg(feature = "ureq")]
 impl Default for OpenFreeMap {
     fn default() -> Self {
         Self::new()
@@ -258,7 +275,9 @@ impl fmt::Debug for OpenFreeMap {
 }
 
 impl OpenFreeMap {
-    /// The source, fetching with a [`UreqClient`], keeping nothing on disk.
+    /// The source, fetching with a [`UreqClient`], keeping nothing on disk (the
+    /// `ureq` feature).
+    #[cfg(feature = "ureq")]
     pub fn new() -> OpenFreeMap {
         Builder::default().build()
     }
@@ -1449,9 +1468,10 @@ mod tests {
         }
     }
 
-    /// A real tile of Paris from OpenFreeMap: `cargo test --features openfreemap --
+    /// A real tile of Paris from OpenFreeMap: `cargo test --features ureq --
     /// --ignored`.
     #[test]
+    #[cfg(feature = "ureq")]
     #[ignore = "fetches a tile from OpenFreeMap"]
     fn a_real_tile_is_fetched_and_drawn() {
         let map = OpenFreeMap::new();

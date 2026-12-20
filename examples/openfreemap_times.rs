@@ -3,7 +3,7 @@
 //! kept in a temporary folder, removed at the end.
 //!
 //! ```sh
-//! cargo run --release --features openfreemap --example openfreemap_times
+//! cargo run --release --features ureq --example openfreemap_times
 //! ```
 
 use std::error::Error;

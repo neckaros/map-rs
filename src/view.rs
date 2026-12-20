@@ -13,8 +13,13 @@ pub const TILE_SIZE: f64 = 256.;
 /// The last latitude Web Mercator shows, north and south.
 pub const MAX_LAT: f64 = 85.051_128_779_806_59;
 
-/// The deepest zoom: a few streets.
+/// The deepest zoom of a view by default: a few streets
+/// ([`Viewport::with_max_zoom`] changes it).
 pub const MAX_ZOOM: f64 = 17.;
+
+/// The most tiles [`Viewport::tiles_at`] gives: a zoom needing more for the view (far
+/// deeper than the view's own) gives none.
+pub const MAX_VISIBLE_TILES: usize = 1 << 12;
 
 /// Longitude and latitude (degrees) to Mercator `x` and `y`, each from 0 to 1. The
 /// latitude is clamped to [`MAX_LAT`].
@@ -56,6 +61,7 @@ pub struct Viewport {
     center: (f64, f64),
     zoom: f64,
     size: (f64, f64),
+    max_zoom: f64,
 }
 
 impl Default for Viewport {
@@ -65,6 +71,7 @@ impl Default for Viewport {
             center: (0.5, 0.5),
             zoom: 0.,
             size: (TILE_SIZE, TILE_SIZE),
+            max_zoom: MAX_ZOOM,
         }
     }
 }
@@ -75,6 +82,21 @@ impl Viewport {
         let mut view = Viewport::default();
         view.resize(width, height);
         view
+    }
+
+    /// The view zooming in no deeper than `max_zoom` ([`MAX_ZOOM`] by default), from 0
+    /// to [`TileId::MAX_ZOOM`]. A value that is not a number is ignored.
+    pub fn with_max_zoom(mut self, max_zoom: f64) -> Viewport {
+        if !max_zoom.is_nan() {
+            self.max_zoom = max_zoom.clamp(0., f64::from(TileId::MAX_ZOOM));
+            self.clamp();
+        }
+        self
+    }
+
+    /// The deepest zoom of the view.
+    pub fn max_zoom(&self) -> f64 {
+        self.max_zoom
     }
 
     /// The zoom: the world is `TILE_SIZE * 2^zoom` pixels wide.
@@ -106,7 +128,12 @@ impl Viewport {
     }
 
     /// The view at a new size, its center kept.
+    ///
+    /// Sizes that are not finite numbers are ignored.
     pub fn resize(&mut self, width: f64, height: f64) {
+        if !width.is_finite() || !height.is_finite() {
+            return;
+        }
         self.size = (width.max(1.), height.max(1.));
         self.clamp();
     }
@@ -130,7 +157,12 @@ impl Viewport {
     }
 
     /// Moves the map by a drag of `dx`, `dy` pixels.
+    ///
+    /// Moves that are not finite numbers are ignored.
     pub fn pan(&mut self, dx: f64, dy: f64) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
         let world = self.world();
         self.center.0 -= dx / world;
         self.center.1 -= dy / world;
@@ -139,9 +171,14 @@ impl Viewport {
 
     /// Zooms by `levels` (1 doubles the scale), keeping the point under `anchor`
     /// (pixels of the view) where it is.
+    ///
+    /// Values that are not finite numbers are ignored.
     pub fn zoom_at(&mut self, levels: f64, anchor: (f64, f64)) {
+        if !levels.is_finite() || !anchor.0.is_finite() || !anchor.1.is_finite() {
+            return;
+        }
         let under = self.mercator_point(anchor.0, anchor.1);
-        self.zoom = (self.zoom + levels).clamp(self.min_zoom(), MAX_ZOOM);
+        self.zoom = self.zoom_in_range(self.zoom + levels);
         let world = self.world();
         self.center = (
             under.0 - (anchor.0 - self.size.0 / 2.) / world,
@@ -156,9 +193,20 @@ impl Viewport {
     }
 
     /// Shows the area `[west, south, east, north]` (degrees) as large as it fits, with
-    /// a margin, at most `max_zoom`.
+    /// a margin, at most `max_zoom` (and the view's own [`Viewport::max_zoom`]).
+    ///
+    /// The world does not wrap: an area across the 180th meridian (`west` east of
+    /// `east`) is shown from the world's west edge to its east edge. An area or a zoom
+    /// that is not finite numbers is ignored.
     pub fn fit(&mut self, area: [f64; 4], max_zoom: f64) {
-        let [west, south, east, north] = area;
+        if area.iter().any(|value| !value.is_finite()) || max_zoom.is_nan() {
+            return;
+        }
+        let [mut west, south, mut east, north] = area;
+        if west > east {
+            (west, east) = (-180., 180.);
+        }
+        let (south, north) = (south.min(north), south.max(north));
         let (x0, y0) = project(west, north);
         let (x1, y1) = project(east, south);
         let margin = 0.8;
@@ -167,7 +215,7 @@ impl Viewport {
         let zoom = (self.size.0 * margin / width)
             .min(self.size.1 * margin / height)
             .log2();
-        self.zoom = zoom.min(max_zoom).clamp(self.min_zoom(), MAX_ZOOM);
+        self.zoom = self.zoom_in_range(zoom.min(max_zoom));
         self.center = ((x0 + x1) / 2., (y0 + y1) / 2.);
         self.clamp();
     }
@@ -200,8 +248,8 @@ impl Viewport {
     /// The zoom of the tiles drawn for this view: the zoom rounded, so a tile shows
     /// between 0.71 and 1.41 times its own size.
     pub fn tile_zoom(&self) -> u8 {
-        // The zoom stays within 0 and `MAX_ZOOM`: the cast keeps it whole.
-        self.zoom.round().clamp(0., MAX_ZOOM) as u8
+        // Within 0 and `TileId::MAX_ZOOM`: the cast keeps it whole.
+        self.zoom.round().clamp(0., f64::from(TileId::MAX_ZOOM)) as u8
     }
 
     /// The tiles the view needs at [`Viewport::tile_zoom`], the nearest to its center
@@ -212,9 +260,13 @@ impl Viewport {
 
     /// The tiles of zoom `zoom` the view shows, where each sits and how large, the
     /// nearest to the view's center first. Every pixel of the world in view is in one
-    /// of them.
+    /// of them. None past [`TileId::MAX_ZOOM`], nor when the view would need more than
+    /// [`MAX_VISIBLE_TILES`].
     pub fn tiles_at(&self, zoom: u8) -> Vec<VisibleTile> {
-        let count = f64::from(1u32 << zoom.min(TileId::MAX_ZOOM));
+        if zoom > TileId::MAX_ZOOM {
+            return Vec::new();
+        }
+        let count = f64::from(1u32 << zoom);
         let [x0, y0, x1, y1] = self.mercator_area();
         let range = |from: f64, to: f64| {
             let first = (from * count).floor().max(0.);
@@ -225,6 +277,10 @@ impl Viewport {
         let (left, right, any_x) = range(x0, x1);
         let (top, bottom, any_y) = range(y0, y1);
         if !any_x || !any_y {
+            return Vec::new();
+        }
+        let many = (u64::from(right - left) + 1) * (u64::from(bottom - top) + 1);
+        if many > MAX_VISIBLE_TILES as u64 {
             return Vec::new();
         }
         let size = self.world() / count;
@@ -246,8 +302,15 @@ impl Viewport {
     }
 
     /// Keeps the zoom in its range and the view inside the world.
+    /// `zoom` within the view's least and deepest zooms (the least wins when the view
+    /// is so large that it is deeper).
+    fn zoom_in_range(&self, zoom: f64) -> f64 {
+        let least = self.min_zoom();
+        zoom.min(self.max_zoom).max(least)
+    }
+
     fn clamp(&mut self) {
-        self.zoom = self.zoom.clamp(self.min_zoom(), MAX_ZOOM);
+        self.zoom = self.zoom_in_range(self.zoom);
         let world = self.world();
         let axis = |center: f64, size: f64| {
             let half = size / 2. / world;
@@ -364,6 +427,55 @@ mod tests {
         // One place: as deep as allowed.
         view.fit([2.35, 48.85, 2.35, 48.85], 12.);
         assert!(near(view.zoom(), 12.));
+    }
+
+    #[test]
+    fn values_that_are_not_numbers_are_ignored() {
+        let mut view = Viewport::new(800., 600.);
+        view.fit([-5., 42., 8., 51.], 12.);
+        let before = view;
+        view.pan(f64::NAN, 0.);
+        view.zoom_at(f64::INFINITY, (0., 0.));
+        view.zoom_at(1., (f64::NAN, 0.));
+        view.fit([f64::NAN, 0., 1., 1.], 12.);
+        view.fit([0., 0., 1., 1.], f64::NAN);
+        view.resize(f64::INFINITY, 10.);
+        assert_eq!(view, before.with_max_zoom(f64::NAN));
+    }
+
+    #[test]
+    fn an_area_across_the_180th_meridian_spans_the_world() {
+        let mut view = Viewport::new(800., 600.);
+        // From Fiji (178° E) to Samoa (172° W).
+        view.fit([178., -18., -172., -13.], 12.);
+        let [west, _, east, _] = view.area();
+        assert!(west < -170. && east > 170., "{west} {east}");
+    }
+
+    #[test]
+    fn the_deepest_zoom_is_the_view_s_own() {
+        let mut view = Viewport::new(800., 600.).with_max_zoom(20.);
+        assert_eq!(view.max_zoom(), 20.);
+        view.zoom_by(30.);
+        assert_eq!(view.zoom(), 20.);
+        assert_eq!(view.tile_zoom(), 20);
+        view.fit([2.35, 48.85, 2.35, 48.85], 30.);
+        assert_eq!(view.zoom(), 20.);
+        let view = view.with_max_zoom(10.);
+        assert_eq!(view.zoom(), 10.);
+        assert_eq!(Viewport::default().with_max_zoom(99.).max_zoom(), 24.);
+        // A view larger than the world at its deepest zoom: the least zoom wins.
+        let huge = Viewport::new(1e6, 1e6).with_max_zoom(0.);
+        assert!(huge.zoom() > 0.);
+    }
+
+    #[test]
+    fn tiles_far_deeper_than_the_view_are_none() {
+        let view = Viewport::new(800., 600.);
+        assert!(view.tiles_at(25).is_empty());
+        assert!(view.tiles_at(24).is_empty());
+        assert!(view.tiles_at(30).is_empty());
+        assert!(!view.tiles_at(5).is_empty());
     }
 
     #[test]

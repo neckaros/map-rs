@@ -6,9 +6,11 @@
 //! overlapping another, all inside the view, each with its position. The app writes
 //! them over the tiles, a city's dot too (a circle of [`DOT_RADIUS`]).
 
-use crate::view::{MAX_ZOOM, Viewport, project, unproject};
+use crate::view::{Viewport, project, unproject};
 
-/// Pixels kept clear around a name: no other name is written there.
+/// Pixels each name keeps clear around it: the box of every name written is grown by
+/// this on each side, and two grown boxes never overlap, so two names stay at least
+/// twice this apart.
 pub const GAP: f32 = 6.;
 
 /// The most names a view writes.
@@ -103,8 +105,7 @@ impl Place {
 
     /// Whether a view at `zoom` shows it.
     pub fn shows_at(&self, zoom: f64) -> bool {
-        let zoom = zoom.min(MAX_ZOOM) as f32;
-        (self.min_zoom..=self.max_zoom).contains(&zoom)
+        (self.min_zoom..=self.max_zoom).contains(&(zoom as f32))
     }
 }
 
@@ -157,11 +158,14 @@ impl<'a> Label<'a> {
 
 /// The names of `places` the view writes, the most important first (`places`' own
 /// order). A place is a candidate when the view's zoom shows it and the view holds it;
-/// its name is left out when it would overlap one already written (with a [`GAP`]
-/// around each) or leave the view, and after [`MAX_LABELS`].
+/// its name is left out when it would overlap one already written (each grown by
+/// [`GAP`] on every side) or leave the view, and after [`MAX_LABELS`]. A city's box
+/// holds its dot too.
 ///
 /// `measure` gives a text's width and height in pixels, for its kind (the app's font
-/// for it).
+/// for it). It is asked only for the places that may be written: not for one under a
+/// name already written. A place whose measure is negative, or not a finite number, is
+/// left out.
 ///
 /// ```
 /// use map_rs::labels::{Anchor, LabelKind, Place, place};
@@ -197,22 +201,43 @@ pub fn place<'a>(
         {
             continue;
         }
-        let (text_width, text_height) = measure(&place.name, place.kind);
         let (sx, sy) = view.screen_point(place.x, place.y);
         let (sx, sy) = (sx as f32, sy as f32);
+        // Under a name already written: its own box, which holds its place, would
+        // overlap it. Text is not measured for nothing.
+        let under =
+            |other: &[f32; 4]| other[0] < sx && sx < other[2] && other[1] < sy && sy < other[3];
+        if taken.iter().any(under) {
+            continue;
+        }
+        let (text_width, text_height) = measure(&place.name, place.kind);
+        if !(text_width.is_finite() && text_height.is_finite())
+            || text_width < 0.
+            || text_height < 0.
+        {
+            continue;
+        }
         let dot = place.kind.anchor() == Anchor::BesideDot;
         let origin = if dot {
             (sx + DOT_RADIUS * 2., sy - text_height / 2.)
         } else {
             (sx - text_width / 2., sy - text_height / 2.)
         };
-        let left = if dot { sx - DOT_RADIUS } else { origin.0 };
-        let room = [
-            left,
-            origin.1,
-            origin.0 + text_width,
-            origin.1 + text_height,
-        ];
+        let room = if dot {
+            [
+                sx - DOT_RADIUS,
+                origin.1.min(sy - DOT_RADIUS),
+                origin.0 + text_width,
+                (origin.1 + text_height).max(sy + DOT_RADIUS),
+            ]
+        } else {
+            [
+                origin.0,
+                origin.1,
+                origin.0 + text_width,
+                origin.1 + text_height,
+            ]
+        };
         if room[0] < 0. || room[1] < 0. || room[2] > width || room[3] > height {
             continue;
         }
@@ -296,11 +321,46 @@ mod tests {
     }
 
     #[test]
+    fn a_name_under_another_is_not_measured_and_bad_measures_are_left_out() {
+        let places = [
+            Place::new("Paris", LabelKind::Capital, 2.35, 48.85),
+            Place::new("Montreuil", LabelKind::City, 2.44, 48.86),
+            Place::new("Lyon", LabelKind::City, 4.83, 45.76),
+        ];
+        let mut view = Viewport::new(800., 600.);
+        view.fit([-5., 42., 8., 51.], 6.);
+        let mut measured = Vec::new();
+        let labels = place(&view, &places, |text, kind| {
+            measured.push(text.to_owned());
+            measure(text, kind)
+        });
+        assert_eq!(labels.len(), 2);
+        assert_eq!(measured, ["Paris", "Lyon"]);
+        // A measure that is not a number, or negative: left out.
+        let labels = place(&view, &places, |text, _| match text {
+            "Paris" => (f32::NAN, 15.),
+            "Montreuil" => (-1., 15.),
+            _ => (28., 15.),
+        });
+        let names: Vec<&str> = labels.iter().map(Label::text).collect();
+        assert_eq!(names, ["Lyon"]);
+        // A text shorter than its dot: the box holds the dot.
+        let labels = place(&view, &places[2..], |_, _| (10., 1.));
+        let (_, y) = labels[0].point();
+        assert_eq!(labels[0].text_origin().1, y - 0.5);
+    }
+
+    #[test]
     fn names_show_at_their_zooms_only_and_at_most_max_labels() {
         let city = Place::new("Lyon", LabelKind::City, 4.83, 45.76).with_zooms(5., 99.);
         assert!(!city.shows_at(4.9));
         assert!(city.shows_at(5.));
         assert!(city.shows_at(30.));
+        // Past the views' default deepest zoom too.
+        let deep = Place::new("x", LabelKind::City, 0., 0.).with_zooms(18., 20.);
+        assert!(deep.shows_at(19.) && !deep.shows_at(17.));
+        let shallow = Place::new("x", LabelKind::City, 0., 0.).with_zooms(0., 17.);
+        assert!(!shallow.shows_at(20.));
         let (lon, lat) = city.lon_lat();
         assert!((lon - 4.83).abs() < 1e-9 && (lat - 45.76).abs() < 1e-9);
 

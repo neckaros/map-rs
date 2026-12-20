@@ -14,6 +14,9 @@ use crate::tiles::TileId;
 
 mod painter;
 
+/// The widest tile drawn, in pixels: 16 times 256. A larger request fails.
+pub const MAX_TILE_SIZE: u32 = 4096;
+
 #[cfg(feature = "natural_earth")]
 pub(crate) use painter::{Shape, TilePainter};
 
@@ -89,9 +92,12 @@ impl Style {
     }
 
     /// The style with borders this wide, in pixels of a tile shown at its own size
-    /// (they grow with the screen's scale). Negative widths count as 0.
+    /// (they grow with the screen's scale). Negative widths count as 0; a width that
+    /// is not a number, or infinite, is ignored.
     pub fn with_border_width(mut self, width: f32) -> Style {
-        self.border_width = width.max(0.);
+        if width.is_finite() {
+            self.border_width = width.max(0.);
+        }
         self
     }
 
@@ -146,8 +152,8 @@ pub struct TileRequest {
 }
 
 impl TileRequest {
-    /// The tile `id`, `size` pixels wide and tall (`256 × the screen's scale`), in the
-    /// default style.
+    /// The tile `id`, `size` pixels wide and tall (`256 × the screen's scale`, at
+    /// most [`MAX_TILE_SIZE`]), in the default style.
     pub fn new(id: TileId, size: u32) -> TileRequest {
         TileRequest {
             id,
@@ -184,6 +190,7 @@ pub struct TileImage {
     width: u32,
     height: u32,
     pixels: Vec<u8>,
+    stand_in: bool,
 }
 
 impl std::fmt::Debug for TileImage {
@@ -191,6 +198,7 @@ impl std::fmt::Debug for TileImage {
         f.debug_struct("TileImage")
             .field("width", &self.width)
             .field("height", &self.height)
+            .field("stand_in", &self.stand_in)
             .finish_non_exhaustive()
     }
 }
@@ -208,7 +216,25 @@ impl TileImage {
             width,
             height,
             pixels: rgba,
+            stand_in: false,
         })
+    }
+
+    /// The image marked as a stand-in: drawn by another source than the one asked,
+    /// which could not give the tile for now (offline, say). Show it, but ask for the
+    /// tile again later rather than keeping it for good. A [`Fallback`] marks the
+    /// images its second source draws for that reason.
+    ///
+    /// [`Fallback`]: crate::tiles::Fallback
+    pub fn into_stand_in(mut self) -> TileImage {
+        self.stand_in = true;
+        self
+    }
+
+    /// Whether it stands in for a tile that could not be drawn for now: see
+    /// [`TileImage::into_stand_in`].
+    pub fn is_stand_in(&self) -> bool {
+        self.stand_in
     }
 
     /// Its width in pixels.
@@ -281,5 +307,12 @@ mod tests {
         assert_eq!(style, Style::default().with_border_width(1.));
         assert_ne!(style, Style::default());
         assert_eq!(Style::default().with_border_width(-1.).border_width(), 0.);
+        let style = Style::default().with_border_width(2.);
+        assert_eq!(style.with_border_width(f32::INFINITY).border_width(), 2.);
+        assert_eq!(style.with_border_width(f32::NAN).border_width(), 2.);
+        // A stand-in is told apart.
+        let image = TileImage::filled(2, Color::rgb(1, 2, 3));
+        assert!(!image.is_stand_in());
+        assert!(image.into_stand_in().is_stand_in());
     }
 }

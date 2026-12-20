@@ -28,6 +28,6 @@ Download the eight GeoJSON files from
 python data/natural_earth/natural_earth.py <geojson folder> data/natural_earth
 ```
 
-`natural_earth.py` describes the format (`RSMP`): land is cut into squares (30°,
-10° and 5°) so a tile draws only the ones it shows, and border lines into pieces
+`natural_earth.py` describes the format (`RSMP`): land is cut into squares (30Â°,
+10Â° and 5Â°) so a tile draws only the ones it shows, and border lines into pieces
 of at most 256 points.

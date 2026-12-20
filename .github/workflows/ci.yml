@@ -35,7 +35,9 @@ jobs:
       - name: Test doc examples
         run: cargo test --doc --all-features --locked
       - name: Test without default features
-        run: cargo test --lib --no-default-features --locked
+        run: |
+          cargo test --lib --no-default-features --locked
+          cargo test --doc --no-default-features --locked
 
   lint:
     name: Check & lint
@@ -59,7 +61,9 @@ jobs:
       - name: Clippy without default features
         run: cargo clippy --all-targets --no-default-features --locked -- -D warnings
       - name: Check docs
-        run: cargo doc --no-deps --all-features --locked
+        run: |
+          cargo doc --no-deps --all-features --locked
+          cargo doc --no-deps --no-default-features --locked
         env:
           RUSTDOCFLAGS: -D warnings
       - name: Verify package contents
@@ -67,10 +71,32 @@ jobs:
       - name: Clean crate artifacts from cache
         run: rm -rf target/package
 
+  msrv:
+    name: Check the oldest Rust supported
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+      - name: Install the crate's rust-version
+        shell: bash
+        run: |
+          msrv="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')"
+          rustup toolchain install "$msrv" --profile minimal
+          echo "MSRV=$msrv" >> "$GITHUB_ENV"
+      - name: Cache build
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-msrv
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test with the oldest Rust supported
+        run: |
+          cargo "+$MSRV" test --all-targets --all-features --locked
+          cargo "+$MSRV" check --no-default-features --locked
+
   publish:
     name: Publish new version
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    needs: [test, lint]
+    needs: [test, lint, msrv]
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository

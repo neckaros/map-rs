@@ -102,20 +102,50 @@ struct World {
     places: LazyLock<Vec<Place>>,
 }
 
-fn layer(bytes: &[u8]) -> Vec<Shape> {
-    parse(bytes).unwrap_or_default()
+fn layer(bytes: &[u8], kind: u8) -> Vec<Shape> {
+    parse(bytes, kind).unwrap_or_default()
 }
 
 static WORLD: World = World {
     land: [
-        LazyLock::new(|| layer(include_bytes!("../data/natural_earth/land_110m.bin"))),
-        LazyLock::new(|| layer(include_bytes!("../data/natural_earth/land_50m.bin"))),
-        LazyLock::new(|| layer(include_bytes!("../data/natural_earth/land_10m.bin"))),
+        LazyLock::new(|| {
+            layer(
+                include_bytes!("../data/natural_earth/land_110m.bin"),
+                KIND_LAND,
+            )
+        }),
+        LazyLock::new(|| {
+            layer(
+                include_bytes!("../data/natural_earth/land_50m.bin"),
+                KIND_LAND,
+            )
+        }),
+        LazyLock::new(|| {
+            layer(
+                include_bytes!("../data/natural_earth/land_10m.bin"),
+                KIND_LAND,
+            )
+        }),
     ],
     borders: [
-        LazyLock::new(|| layer(include_bytes!("../data/natural_earth/borders_110m.bin"))),
-        LazyLock::new(|| layer(include_bytes!("../data/natural_earth/borders_50m.bin"))),
-        LazyLock::new(|| layer(include_bytes!("../data/natural_earth/borders_10m.bin"))),
+        LazyLock::new(|| {
+            layer(
+                include_bytes!("../data/natural_earth/borders_110m.bin"),
+                KIND_BORDERS,
+            )
+        }),
+        LazyLock::new(|| {
+            layer(
+                include_bytes!("../data/natural_earth/borders_50m.bin"),
+                KIND_BORDERS,
+            )
+        }),
+        LazyLock::new(|| {
+            layer(
+                include_bytes!("../data/natural_earth/borders_10m.bin"),
+                KIND_BORDERS,
+            )
+        }),
     ],
     places: LazyLock::new(|| {
         parse_places(include_bytes!("../data/natural_earth/labels.bin")).unwrap_or_default()
@@ -125,11 +155,13 @@ static WORLD: World = World {
 /// Reads the place names file (see `natural_earth.py`). `None` when it is not one.
 fn parse_places(bytes: &[u8]) -> Option<Vec<Place>> {
     let mut reader = Reader { bytes, at: 0 };
-    if reader.take(4)? != b"RSMP" || reader.take(4)?.first() != Some(&2) {
+    if reader.take(4)? != b"RSMP" || reader.take(4)?.first() != Some(&KIND_PLACES) {
         return None;
     }
     let count = reader.u32()? as usize;
-    let mut places = Vec::with_capacity(count.min(1 << 16));
+    // Each place takes 18 bytes or more: a count past what the file holds is
+    // never believed.
+    let mut places = Vec::with_capacity(count.min(reader.remaining() / 18));
     for _ in 0..count {
         let (lon, lat) = (f64::from(reader.f32()?), f64::from(reader.f32()?));
         let (min_zoom, max_zoom) = (reader.f32()?, reader.f32()?);
@@ -148,26 +180,32 @@ fn parse_places(bytes: &[u8]) -> Option<Vec<Place>> {
     Some(places)
 }
 
-/// Reads a map file (see `natural_earth.py`), its points projected to Mercator.
-/// `None` when it is not one.
-fn parse(bytes: &[u8]) -> Option<Vec<Shape>> {
+/// The kind of a map file, after its magic: land, borders, or place names.
+const KIND_LAND: u8 = 0;
+const KIND_BORDERS: u8 = 1;
+const KIND_PLACES: u8 = 2;
+
+/// Reads a map file of `kind` (see `natural_earth.py`), its points projected to
+/// Mercator. `None` when it is not one.
+fn parse(bytes: &[u8], kind: u8) -> Option<Vec<Shape>> {
     let mut reader = Reader { bytes, at: 0 };
-    if reader.take(4)? != b"RSMP" {
+    if reader.take(4)? != b"RSMP" || reader.take(4)?.first() != Some(&kind) {
         return None;
     }
-    reader.take(4)?;
     let count = reader.u32()? as usize;
-    let mut shapes = Vec::with_capacity(count.min(1 << 16));
+    // A shape takes 20 bytes or more, a ring 4, a point 8: counts past what the file
+    // holds are never believed.
+    let mut shapes = Vec::with_capacity(count.min(reader.remaining() / 20));
     for _ in 0..count {
         let (west, south) = (f64::from(reader.f32()?), f64::from(reader.f32()?));
         let (east, north) = (f64::from(reader.f32()?), f64::from(reader.f32()?));
         let (x0, y0) = project(west, north);
         let (x1, y1) = project(east, south);
         let rings_count = reader.u32()? as usize;
-        let mut rings = Vec::with_capacity(rings_count.min(1 << 12));
+        let mut rings = Vec::with_capacity(rings_count.min(reader.remaining() / 4));
         for _ in 0..rings_count {
             let points = reader.u32()? as usize;
-            let mut ring = Vec::with_capacity(points.min(1 << 20));
+            let mut ring = Vec::with_capacity(points.min(reader.remaining() / 8));
             for _ in 0..points {
                 let (lon, lat) = (f64::from(reader.f32()?), f64::from(reader.f32()?));
                 let (x, y) = project(lon, lat);
@@ -189,6 +227,10 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.at)
+    }
+
     fn take(&mut self, len: usize) -> Option<&[u8]> {
         let slice = self.bytes.get(self.at..self.at.checked_add(len)?)?;
         self.at += len;
@@ -223,7 +265,18 @@ mod tests {
                 assert!(shape.rings.iter().all(|ring| ring.len() >= 3));
             }
         }
-        assert!(parse(b"nope").is_none());
+        assert!(parse(b"nope", KIND_LAND).is_none());
+        // A land file is not read as borders.
+        let land = include_bytes!("../data/natural_earth/land_110m.bin");
+        assert!(parse(land, KIND_BORDERS).is_none());
+        // A file saying it holds billions of shapes, in a few bytes: nothing read, and
+        // nothing much reserved.
+        let mut lying = b"RSMP\0\0\0\0".to_vec();
+        lying.extend(u32::MAX.to_le_bytes());
+        assert!(parse(&lying, KIND_LAND).is_none());
+        let mut lying = b"RSMP\x02\0\0\0".to_vec();
+        lying.extend(u32::MAX.to_le_bytes());
+        assert!(parse_places(&lying).is_none());
         assert!(parse_places(b"nope").is_none());
     }
 
@@ -322,6 +375,20 @@ mod tests {
                 .iter()
                 .all(|p| *p == SEA.to_rgba())
         );
+    }
+
+    #[test]
+    fn the_deepest_tiles_of_polar_land_are_drawn() {
+        // Greenland and Antarctica at the deepest zooms: their land squares reach
+        // millions of pixels away from the tile.
+        for (zoom, lon, lat, size) in [
+            (24, -40., 72., 512),
+            (23, -40., 72., 1024),
+            (24, 0., -80., 512),
+        ] {
+            let (image, (x, y)) = tile(zoom, lon, lat, size);
+            assert_eq!(image.pixel(x, y), Some(LAND), "zoom {zoom} {lon} {lat}");
+        }
     }
 
     #[test]

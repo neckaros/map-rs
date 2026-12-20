@@ -2,9 +2,16 @@
 //!
 //! A tile is a square of the world at a whole zoom (`z/x/y`, as web map tiles). A
 //! [`TileSource`] draws it to an image for a [`TileRequest`]: the crate makes every
-//! tile image, the app only shows them. [`NaturalEarth`](crate::natural_earth::NaturalEarth)
-//! is the source built in, offline; a [`Fallback`] puts a source in front of another,
-//! which draws every tile the first cannot.
+//! tile image, the app only shows them. `NaturalEarth` (in the `natural_earth`
+//! module, a default feature) is the source built in, offline; a [`Fallback`] puts a
+//! source in front of another, which draws the tiles the first has not or cannot
+//! reach.
+//!
+//! The types here are made to grow without breaking: [`TileError`] is
+//! `non_exhaustive`, [`TileRequest`] and [`TileImage`] keep their fields private, and
+//! what sources may do later (stop a drawing early, give the place names of their
+//! tiles) comes as new methods of [`TileSource`] with a default, which every source
+//! of today keeps.
 
 use std::fmt;
 use std::sync::Arc;
@@ -103,10 +110,13 @@ impl fmt::Display for TileId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TileError {
-    /// The source has no such tile, or cannot reach it now (offline, say): another
-    /// source may draw it.
+    /// The source has no such tile: another source may draw it, for good.
     Missing,
-    /// The tile cannot be drawn: its data is broken, or the request is (a size of 0).
+    /// The source cannot give the tile now (offline, say), and may later: another
+    /// source may stand in for it.
+    Unavailable(String),
+    /// The tile cannot be drawn: the request is wrong (a size of 0) or the source
+    /// broken. Another source would fail too.
     Failed(String),
 }
 
@@ -114,6 +124,7 @@ impl fmt::Display for TileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TileError::Missing => f.write_str("no such tile"),
+            TileError::Unavailable(why) => write!(f, "the tile cannot be had now: {why}"),
             TileError::Failed(why) => write!(f, "cannot draw the tile: {why}"),
         }
     }
@@ -148,9 +159,14 @@ impl<T: TileSource + ?Sized> TileSource for Arc<T> {
     }
 }
 
-/// Two sources, the first in front: the second draws every tile the first cannot
-/// (missing, unreachable or broken), so the map never shows a hole while one source
-/// can draw it.
+/// Two sources, the first in front: the second draws the tiles the first has not
+/// ([`TileError::Missing`]) or cannot reach now ([`TileError::Unavailable`]), so the
+/// map shows no hole while one source can draw it. A request the first finds wrong
+/// ([`TileError::Failed`]) fails.
+///
+/// What the second draws for a tile the first could not reach is marked as a stand-in
+/// ([`TileImage::is_stand_in`]): an app keeping tiles asks for it again later, when
+/// the first may give it. What it draws for a tile the first has not is the tile.
 #[derive(Debug, Clone, Default)]
 pub struct Fallback<P, S> {
     primary: P,
@@ -158,17 +174,31 @@ pub struct Fallback<P, S> {
 }
 
 impl<P: TileSource, S: TileSource> Fallback<P, S> {
-    /// `primary`, and `secondary` for the tiles it cannot draw.
+    /// `primary`, and `secondary` for the tiles it has not or cannot reach.
     pub fn new(primary: P, secondary: S) -> Fallback<P, S> {
         Fallback { primary, secondary }
+    }
+
+    /// The source in front.
+    pub fn primary(&self) -> &P {
+        &self.primary
+    }
+
+    /// The source behind it.
+    pub fn secondary(&self) -> &S {
+        &self.secondary
     }
 }
 
 impl<P: TileSource, S: TileSource> TileSource for Fallback<P, S> {
     fn render(&self, request: &TileRequest) -> Result<TileImage, TileError> {
-        self.primary
-            .render(request)
-            .or_else(|_| self.secondary.render(request))
+        match self.primary.render(request) {
+            Err(TileError::Missing) => self.secondary.render(request),
+            Err(TileError::Unavailable(_)) => {
+                self.secondary.render(request).map(TileImage::into_stand_in)
+            }
+            drawn => drawn,
+        }
     }
 }
 
@@ -220,10 +250,29 @@ mod tests {
         let request = TileRequest::new(TileId::new(0, 0, 0).unwrap(), 4);
         let image = TileImage::filled(4, Color::rgb(1, 2, 3));
         let other = TileImage::filled(4, Color::rgb(9, 9, 9));
+        // Missing in front: the second's tile, for good.
         let missing = Fallback::new(Fixed(Err(TileError::Missing)), Fixed(Ok(image.clone())));
         assert_eq!(missing.render(&request), Ok(image.clone()));
+        // Out of reach in front: the second's tile, as a stand-in.
+        let offline = Fallback::new(
+            Fixed(Err(TileError::Unavailable("offline".into()))),
+            Fixed(Ok(image.clone())),
+        );
+        let drawn = offline.render(&request).unwrap();
+        assert!(drawn.is_stand_in());
+        assert_eq!(drawn.rgba(), image.rgba());
+        // A wrong request is not drawn by the second.
+        let wrong = Fallback::new(
+            Fixed(Err(TileError::Failed("wrong".into()))),
+            Fixed(Ok(image.clone())),
+        );
+        assert_eq!(
+            wrong.render(&request),
+            Err(TileError::Failed("wrong".into()))
+        );
         let found = Fallback::new(Fixed(Ok(other.clone())), Fixed(Ok(image)));
-        assert_eq!(found.render(&request), Ok(other));
+        assert_eq!(found.render(&request), Ok(other.clone()));
+        assert_eq!(found.primary().0, Ok(other));
         let neither = Fallback::new(
             Fixed(Err(TileError::Missing)),
             Fixed(Err(TileError::Failed("broken".into()))),

@@ -2,14 +2,14 @@
 name = "map-rs"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.88"
 description = "A slippy map for Rust apps, without a UI framework: a Web Mercator view, map tiles drawn as images, place labels as data and weighted points"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/neckaros/map-rs"
 readme = "README.md"
 keywords = ["map", "tiles", "mercator", "natural-earth", "gis"]
 categories = ["graphics", "rendering", "science::geo"]
-exclude = ["/.github", "/examples-out"]
+exclude = ["/.github", "/examples-out", "/.gitattributes", "/.gitignore", "/clippy.toml", "/rust-toolchain.toml"]
 
 [lib]
 name = "map_rs"

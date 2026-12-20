@@ -9,9 +9,10 @@ crate gives it, with its own toolkit. Nothing in it depends on a UI crate.
   area shown (poles at the edges), and the tiles a view needs (`z/x/y` at a whole
   zoom), each with where it sits on screen and its scale at fractional zooms.
 - **`tiles`**: `TileId` and the `TileSource` trait, which draws a tile. `Fallback`
-  puts a source in front of another, which draws every tile the first cannot.
+  puts a source in front of another, which draws the tiles the first has not, and
+  stands in (`TileImage::is_stand_in`) for those it cannot reach now.
 - **`render`**: a tile drawn to RGBA pixels with [tiny-skia], at the size the app
-  gives (256 × the screen's scale, sharp on HiDPI screens), in the `Style` of the
+  gives (256 Ã— the screen's scale, sharp on HiDPI screens), in the `Style` of the
   app's theme (sea, land, borders). Drawing is synchronous and thread-safe: run it
   off the UI thread.
 - **`natural_earth`** (default feature): the land, borders and place names of
@@ -53,8 +54,10 @@ A Natural Earth tile takes well under a millisecond at most zooms (release build
 one thread): at 512 pixels, about 0.7 ms on average at zoom 6 (10m land) and 0.25 ms
 from zoom 10, about 6 ms at most for the busiest tile of zooms 0 to 3. Only the shapes a
 tile shows are drawn: shapes outside it are skipped, as are those smaller than a
-pixel, points are snapped to a quarter pixel, and the points of a line that wander
-beyond the tile are left out.
+pixel, points are snapped to a quarter pixel of the world, and rings and lines are
+clipped to the tile (in `f64`, so the deepest zooms draw as well as the others).
+
+Rust 1.88 or later.
 
 ## Later
 

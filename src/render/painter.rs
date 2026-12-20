@@ -1,11 +1,16 @@
 //! Drawing vector shapes on a tile with tiny-skia: what the built-in sources use.
+//!
+//! Each point is snapped to a grid of the world's pixels, then each ring is clipped to
+//! the tile and a margin (Sutherland–Hodgman, so even-odd filling is unchanged inside
+//! the tile) and each line cut to it (Liang–Barsky), in `f64`: what reaches tiny-skia
+//! stays within a few pixels of the tile, at any zoom.
 
 // Without a built-in source, nothing draws a tile yet.
 #![cfg_attr(not(feature = "natural_earth"), allow(dead_code))]
 
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
-use super::{Color, Style, TileImage, TileRequest};
+use super::{Color, MAX_TILE_SIZE, Style, TileImage, TileRequest};
 use crate::tiles::TileError;
 use crate::view::TILE_SIZE;
 
@@ -20,10 +25,12 @@ pub(crate) struct Shape {
 /// Shapes smaller than this, in pixels, are skipped.
 const MIN_STEP: f64 = 0.75;
 
-/// Points are snapped to a grid of `1 / SNAP` pixel, and a point snapped onto the last
-/// one kept is skipped. Snapping (rather than skipping the points near the last one)
-/// keeps the edges two shapes share on top of each other: Natural Earth's land is cut
-/// into squares, and a moved point would open a seam between two of them.
+/// Points are snapped to a grid of `1 / SNAP` pixel of the world (not of the tile, so
+/// a point near a tile's edge lands on the same spot in both tiles), and a point
+/// snapped onto the last one is skipped. Snapping (rather than skipping the points
+/// near the last one) keeps the edges two shapes share on top of each other: Natural
+/// Earth's land is cut into squares, and a moved point would open a seam between two
+/// of them.
 const SNAP: f64 = 4.;
 
 /// The least pixels around a tile still drawn; wide borders draw more (`margin`).
@@ -33,13 +40,15 @@ const MARGIN: f64 = 4.;
 /// width at a mitered corner (tiny-skia's miter limit is 4).
 const STROKE_REACH: f64 = 2.;
 
+type Point = (f64, f64);
+
 /// Draws vector shapes on a tile.
 pub(crate) struct TilePainter {
     pixmap: Pixmap,
     /// Pixels of the whole world at this tile's zoom and size.
     world: f64,
     /// The tile's top left corner, in pixels of that world.
-    origin: (f64, f64),
+    origin: Point,
     size: f64,
     style: Style,
     /// Pixels around the tile still drawn: what a border's stroke reaches into it, at
@@ -47,14 +56,24 @@ pub(crate) struct TilePainter {
     margin: f64,
     /// The tile in Mercator, grown by `margin`: shapes outside it are skipped.
     cull: [f64; 4],
-    /// Every ring's points on the tile, reused.
+    /// The pieces of the last ring or line on the tile, end to end.
     points: Vec<(f32, f32)>,
+    /// Where each piece starts in `points`.
+    pieces: Vec<usize>,
+    /// The ring's points snapped, then clipped (reused buffers).
+    snapped: Vec<Point>,
+    clipped: Vec<Point>,
 }
 
 impl TilePainter {
     /// A tile of the sea's colour.
     pub fn new(request: &TileRequest) -> Result<TilePainter, TileError> {
         let size = request.size();
+        if size > MAX_TILE_SIZE {
+            return Err(TileError::Failed(format!(
+                "a tile cannot be {size} pixels wide (at most {MAX_TILE_SIZE})"
+            )));
+        }
         let mut pixmap = Pixmap::new(size, size)
             .ok_or_else(|| TileError::Failed(format!("a tile cannot be {size} pixels wide")))?;
         let style = *request.style();
@@ -76,6 +95,9 @@ impl TilePainter {
             margin,
             cull: [x0 - reach, y0 - reach, x1 + reach, y1 + reach],
             points: Vec::new(),
+            pieces: Vec::new(),
+            snapped: Vec::new(),
+            clipped: Vec::new(),
         })
     }
 
@@ -123,6 +145,7 @@ impl TilePainter {
             width,
             height,
             pixels,
+            stand_in: false,
         }
     }
 
@@ -143,59 +166,170 @@ impl TilePainter {
                 continue;
             }
             for ring in &shape.rings {
-                self.ring(ring);
-                if self.points.len() < least {
-                    continue;
-                }
-                let (x, y) = self.points[0];
-                builder.move_to(x, y);
-                for &(x, y) in &self.points[1..] {
-                    builder.line_to(x, y);
-                }
-                if closed {
-                    builder.close();
+                self.ring(ring, closed);
+                let total = self.points.len();
+                let ends = self.pieces.iter().skip(1).copied().chain([total]);
+                for (start, end) in self.pieces.iter().copied().zip(ends) {
+                    let piece = &self.points[start..end];
+                    if piece.len() < least {
+                        continue;
+                    }
+                    builder.move_to(piece[0].0, piece[0].1);
+                    for &(x, y) in &piece[1..] {
+                        builder.line_to(x, y);
+                    }
+                    if closed {
+                        builder.close();
+                    }
                 }
             }
         }
         builder.finish()
     }
 
-    /// `ring`'s points on the tile in [`TilePainter::points`]: snapped to a grid of
-    /// `1 / SNAP` pixel, never twice the same in a row, and of a run of points beyond one side of the tile (and its margin),
-    /// only the first and the last. The lines between the points left out stay beyond
-    /// that side, so what the tile shows of the ring, filled or stroked, is the same.
-    fn ring(&mut self, ring: &[[f32; 2]]) {
+    /// The pieces of `ring` on the tile, in [`TilePainter::points`] and
+    /// [`TilePainter::pieces`]: its points snapped to the world's grid of `1 / SNAP`
+    /// pixel, never twice the same in a row, in the tile's pixels; then, when it
+    /// reaches past the tile and its margin, a closed ring clipped to them (one piece)
+    /// or an open line cut to them (a piece each time it comes back in).
+    fn ring(&mut self, ring: &[[f32; 2]], closed: bool) {
         let (lo, hi) = (-self.margin, self.size + self.margin);
-        let outside = |x: f64, y: f64| -> u8 {
-            u8::from(x < lo) | u8::from(x > hi) << 1 | u8::from(y < lo) << 2 | u8::from(y > hi) << 3
-        };
-        self.points.clear();
-        let mut last: Option<(f32, f32)> = None;
-        // The sides every point of the run beyond them shares, and its length.
-        let (mut run, mut run_len) = (0u8, 0usize);
+        self.snapped.clear();
+        let mut inside = true;
         for &[x, y] in ring {
-            let sx = ((f64::from(x) * self.world - self.origin.0) * SNAP).round() / SNAP;
-            let sy = ((f64::from(y) * self.world - self.origin.1) * SNAP).round() / SNAP;
-            let point = (sx as f32, sy as f32);
-            if last == Some(point) {
+            let snap = |value: f32, origin: f64| {
+                (f64::from(value) * self.world * SNAP).round() / SNAP - origin
+            };
+            let point = (snap(x, self.origin.0), snap(y, self.origin.1));
+            if self.snapped.last() == Some(&point) {
                 continue;
             }
-            last = Some(point);
-            let code = outside(sx, sy);
-            if code & run != 0 && run_len > 0 {
-                run &= code;
-                // The run's last point so far is now inside it: left out.
-                if run_len >= 2 {
-                    self.points.pop();
-                }
-                self.points.push(point);
-                run_len += 1;
-            } else {
-                self.points.push(point);
-                (run, run_len) = (code, usize::from(code != 0));
-            }
+            inside &= (lo..=hi).contains(&point.0) && (lo..=hi).contains(&point.1);
+            self.snapped.push(point);
+        }
+        self.points.clear();
+        self.pieces.clear();
+        if inside {
+            self.pieces.push(0);
+            let points = self.snapped.iter().map(|&(x, y)| (x as f32, y as f32));
+            self.points.extend(points);
+        } else if closed {
+            clip_ring(&mut self.snapped, &mut self.clipped, lo, hi);
+            self.pieces.push(0);
+            push_points(&mut self.points, &self.snapped);
+        } else {
+            cut_line(&self.snapped, lo, hi, &mut self.points, &mut self.pieces);
         }
     }
+}
+
+/// `points` as `f32`, each different from the last.
+fn push_points(out: &mut Vec<(f32, f32)>, points: &[Point]) {
+    for &(x, y) in points {
+        let point = (x as f32, y as f32);
+        if out.last() != Some(&point) {
+            out.push(point);
+        }
+    }
+}
+
+/// Clips the closed ring `ring` to the square from `lo` to `hi` on both axes, in place
+/// (Sutherland–Hodgman; `spare` is a buffer). What it covers inside the square, filled
+/// even-odd, is unchanged: the parts outside are replaced by lines along its sides.
+fn clip_ring(ring: &mut Vec<Point>, spare: &mut Vec<Point>, lo: f64, hi: f64) {
+    // Each side: whether a point is on the square's side of it, and where a line
+    // from `a` to `b` crosses it.
+    let cross_x = |a: Point, b: Point, x: f64| (x, a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0));
+    let cross_y = |a: Point, b: Point, y: f64| (a.0 + (b.0 - a.0) * (y - a.1) / (b.1 - a.1), y);
+    type Side<'a> = (&'a dyn Fn(Point) -> bool, &'a dyn Fn(Point, Point) -> Point);
+    let sides: [Side; 4] = [
+        (&|p| p.0 >= lo, &|a, b| cross_x(a, b, lo)),
+        (&|p| p.0 <= hi, &|a, b| cross_x(a, b, hi)),
+        (&|p| p.1 >= lo, &|a, b| cross_y(a, b, lo)),
+        (&|p| p.1 <= hi, &|a, b| cross_y(a, b, hi)),
+    ];
+    for (keeps, cross) in sides {
+        let Some(&last) = ring.last() else {
+            return;
+        };
+        spare.clear();
+        let mut previous = last;
+        for &point in ring.iter() {
+            match (keeps(previous), keeps(point)) {
+                (true, true) => spare.push(point),
+                (true, false) => spare.push(cross(previous, point)),
+                (false, true) => {
+                    spare.push(cross(previous, point));
+                    spare.push(point);
+                }
+                (false, false) => {}
+            }
+            previous = point;
+        }
+        std::mem::swap(ring, spare);
+    }
+}
+
+/// Cuts the line `line` to the square from `lo` to `hi` on both axes (Liang–Barsky):
+/// its pieces inside, appended to `points`, each one's start in `pieces`.
+fn cut_line(
+    line: &[Point],
+    lo: f64,
+    hi: f64,
+    points: &mut Vec<(f32, f32)>,
+    pieces: &mut Vec<usize>,
+) {
+    // Whether the last segment kept ended at its own end, inside: the next one, if it
+    // starts there, goes on with the same piece.
+    let mut open = false;
+    for pair in line.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let Some((t0, t1)) = segment_inside(a, b, lo, hi) else {
+            open = false;
+            continue;
+        };
+        let at = |t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        if !(open && t0 == 0.) {
+            pieces.push(points.len());
+            push_points(points, &[at(t0)]);
+        }
+        let end = at(t1);
+        let end = (end.0 as f32, end.1 as f32);
+        if points.last() != Some(&end) {
+            points.push(end);
+        }
+        open = t1 == 1.;
+    }
+}
+
+/// The part of the segment from `a` to `b` inside the square from `lo` to `hi`, as the
+/// fractions of the segment where it starts and ends; `None` when it stays outside.
+fn segment_inside(a: Point, b: Point, lo: f64, hi: f64) -> Option<(f64, f64)> {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let (mut t0, mut t1) = (0_f64, 1_f64);
+    for (p, q) in [
+        (-dx, a.0 - lo),
+        (dx, hi - a.0),
+        (-dy, a.1 - lo),
+        (dy, hi - a.1),
+    ] {
+        if p == 0. {
+            if q < 0. {
+                return None;
+            }
+            continue;
+        }
+        let t = q / p;
+        if p < 0. {
+            t0 = t0.max(t);
+        } else {
+            t1 = t1.min(t);
+        }
+        if t0 > t1 {
+            return None;
+        }
+    }
+    Some((t0, t1))
 }
 
 fn paint(color: Color) -> Paint<'static> {
@@ -210,7 +344,6 @@ fn skia(color: Color) -> tiny_skia::Color {
     tiny_skia::Color::from_rgba8(r, g, b, a)
 }
 
-#[cfg(test)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,15 +406,22 @@ mod tests {
     }
 
     #[test]
-    fn far_points_are_left_out_without_changing_the_tile() {
+    fn far_points_are_clipped_without_changing_the_tile() {
         // A ring around tile 4/5/5 with many points far west of it.
         let mut ring = vec![[0.0, 0.0]];
         ring.extend((0..1000).map(|i| [0.01, i as f32 / 1000.]));
         ring.extend([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0]]);
         let id = TileId::new(4, 5, 5).unwrap();
         let mut tile = painter(id, 256);
-        tile.ring(&ring);
+        tile.ring(&ring, true);
+        assert_eq!(tile.pieces, [0]);
         assert!(tile.points.len() < 10, "{}", tile.points.len());
+        let (lo, hi) = (-tile.margin as f32, (tile.size + tile.margin) as f32);
+        assert!(
+            tile.points
+                .iter()
+                .all(|&(x, y)| (lo..=hi).contains(&x) && (lo..=hi).contains(&y))
+        );
         let shape = Shape {
             bounds: [0., 0., 1., 1.],
             rings: vec![ring],
@@ -290,6 +430,63 @@ mod tests {
         let image = tile.finish();
         assert_eq!(image.pixel(0, 0), Some(LAND));
         assert_eq!(image.pixel(255, 255), Some(LAND));
+    }
+
+    #[test]
+    fn a_line_is_cut_into_its_pieces_on_the_tile() {
+        // Tile 1/0/0, 100 pixels: a line in, out past its right side, and back in.
+        let mut tile = painter(TileId::new(1, 0, 0).unwrap(), 100);
+        let line = [[0.1, 0.1], [0.4, 0.1], [0.9, 0.1], [0.4, 0.2], [0.3, 0.2]];
+        tile.ring(&line, false);
+        assert_eq!(tile.pieces, [0, 3]);
+        assert_eq!(
+            tile.points,
+            [
+                (20., 20.),
+                (80., 20.),
+                (104., 20.),
+                (104., 35.2),
+                (80., 40.),
+                (60., 40.)
+            ]
+        );
+        // Wholly outside: nothing.
+        tile.ring(&[[0.9, 0.9], [0.95, 0.95]], false);
+        assert!(tile.pieces.is_empty() && tile.points.is_empty());
+    }
+
+    #[test]
+    fn a_point_near_a_tile_s_edge_lands_on_the_same_spot_in_both_tiles() {
+        // 255.875 pixels of a world of 512: an eighth of a pixel west of the edge
+        // between tiles 1/0/0 and 1/1/0, a half step of the grid. Snapped in the
+        // tile's own pixels, it would round to 256 in one and 255.75 in the other.
+        let x = 255.875 / 512.;
+        let ring = [[x, 0.1], [x + 0.1, 0.1], [x + 0.1, 0.2]];
+        let mut spots = Vec::new();
+        for column in [0, 1] {
+            let mut tile = painter(TileId::new(1, column, 0).unwrap(), 256);
+            tile.ring(&ring, false);
+            spots.push(f64::from(tile.points[0].0) + tile.origin.0);
+        }
+        assert_eq!(spots[0], spots[1]);
+    }
+
+    #[test]
+    fn the_deepest_tiles_of_polar_land_are_drawn() {
+        // Land around a pole at the deepest zooms: its far points are millions of
+        // pixels away, clipped before tiny-skia sees them.
+        let polar = [square(0.2, 0.0, 0.25, 0.01), square(0.4, 0.97, 0.45, 1.0)];
+        for (zoom, size, x, y) in [
+            (24u8, 512u32, 0.22, 0.005),
+            (23, 1024, 0.22, 0.005),
+            (24, 512, 0.42, 0.99),
+        ] {
+            let count = f64::from(1u32 << zoom);
+            let id = TileId::new(zoom, (x * count) as u32, (y * count) as u32).unwrap();
+            let mut tile = painter(id, size);
+            tile.fill_land(&polar);
+            assert_eq!(tile.finish().pixel(10, 10), Some(LAND), "{id}");
+        }
     }
 
     #[test]
@@ -328,11 +525,13 @@ mod tests {
     }
 
     #[test]
-    fn a_tile_of_no_pixels_fails() {
-        let request = TileRequest::new(TileId::new(0, 0, 0).unwrap(), 0);
-        assert!(matches!(
-            TilePainter::new(&request),
-            Err(TileError::Failed(_))
-        ));
+    fn a_tile_of_no_pixels_or_too_many_fails() {
+        for size in [0, MAX_TILE_SIZE + 1] {
+            let request = TileRequest::new(TileId::new(0, 0, 0).unwrap(), size);
+            assert!(matches!(
+                TilePainter::new(&request),
+                Err(TileError::Failed(_))
+            ));
+        }
     }
 }

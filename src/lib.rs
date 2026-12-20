@@ -10,7 +10,7 @@
 //!   [`TileSource`](tiles::TileSource) trait, which draws a tile.
 //! - [`render`]: a tile drawn to RGBA pixels, at the size the app gives and in the
 //!   [`Style`](render::Style) of its theme.
-//! - [`natural_earth`] (the default `natural_earth` feature): the land, borders and
+//! - `natural_earth` (the default `natural_earth` feature): the land, borders and
 //!   place names of Natural Earth, built in, so the map works offline.
 //! - [`labels`]: place names placed for a view, as data; the app writes them.
 //! - [`points`]: an app's weighted points on the map: where, how large, which one is

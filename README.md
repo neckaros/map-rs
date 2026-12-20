@@ -81,10 +81,13 @@ if let Some(credit) = image.attribution() {
   read at the first tile, a day later, and when tiles fail (at most once a minute):
   they name the version of the planet, which changes when OpenFreeMap rebuilds it.
   The last one read is kept in the cache, so an app started offline draws the tiles
-  it kept.
+  it kept. One read at a time, in the background when there is one to draw with
+  meanwhile; started offline with none kept, it is asked again once the network
+  may be back (5 s).
 - **Errors**: offline, a timeout or a server error is `TileError::Unavailable` (a
   `Fallback` draws a stand-in, the app asks again later); a 404 or an empty tile is
-  `TileError::Missing` (Natural Earth draws it for good).
+  `TileError::Missing` (Natural Earth draws it for good). A tile kept on disk that
+  cannot be read is removed and downloaded again.
 - **Decoding** is the crate's own, small reader of Mapbox Vector Tiles: every read
   checked, buffers grown only with what the tile holds, and a tile past 200,000
   features or 2 million points refused, so a broken or hostile tile is an error,
@@ -93,8 +96,8 @@ if let Some(credit) = image.attribution() {
   `HttpClient` trait: `UreqClient` (rustls, gzip) unless the app gives its own. The
   user agent is `map-rs/<version>`, nothing about the app or its user.
 - **Cancelling**: `TileSource::render_cancellable` takes a flag, checked before the
-  download, before decoding and before drawing; a cancelled drawing is
-  `TileError::Cancelled`, which no fallback draws.
+  download, while waiting for a turn, before decoding and before drawing; a
+  cancelled drawing is `TileError::Cancelled`, which no fallback draws.
 - **Text** is never drawn in a tile. Names of streets and places from the tiles are
   for a later version, as data, as Natural Earth's labels are.
 

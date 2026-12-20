@@ -34,9 +34,12 @@
 //!   which changes each time OpenFreeMap rebuilds it, so they come from its TileJSON
 //!   ([`TILEJSON_URL`]), never written in the crate. It is read at the first tile,
 //!   again a day later, and again when a tile cannot be had (at most once a minute):
-//!   a new planet gives new URLs, and the tile is asked again from it. With a
-//!   [`DiskCache`], the last TileJSON read is kept, so an app started offline still
-//!   draws the tiles it kept.
+//!   if it says anything new (a new planet, another deepest zoom), the tile is asked
+//!   again from it. With a [`DiskCache`], the last TileJSON read is kept, so an app
+//!   started offline still draws the tiles it kept. One read at a time: a day old or
+//!   kept TileJSON is read again in the background, the tiles drawing with it
+//!   meanwhile; only the first tiles, with none to use, wait for a read. Started
+//!   offline with none kept, it is asked again once the 5 s without network pass.
 //! - **Errors.** No answer (offline, a timeout) or an error of the server is
 //!   [`TileError::Unavailable`]: a [`Fallback`](crate::tiles::Fallback) draws a
 //!   stand-in, and the app asks again later. A 404 or an empty tile is
@@ -52,9 +55,11 @@
 //!   own), at most 4 requests at a time, with timeouts. Its user agent is
 //!   [`USER_AGENT`], `map-rs/<version>`, nothing about the app or its user.
 //! - **Caching.** A [`DiskCache`], if the app gives one, keeps the tiles downloaded,
-//!   keyed by URL: a URL names its planet, so a tile kept never changes. The last
-//!   tiles decoded are kept in memory, as the 16 tiles of zoom 16 inside a tile of
-//!   zoom 14 draw from the same data.
+//!   keyed by URL: a URL names its planet, so a tile kept never changes; a tile kept
+//!   that cannot be read is removed and downloaded again. The last 8 tiles decoded
+//!   are kept in memory, as the 16 tiles of zoom 16 inside a tile of zoom 14 draw
+//!   from the same data; a tile is loaded by one thread, the others drawing from it
+//!   wait for it.
 //! - **Drawing.** A quiet, light base under the app's data, as OpenFreeMap's Positron
 //!   style: the land, green areas (parks, gardens and sports grounds; woods,
 //!   wetlands and meadows at half the green), water, buildings from zoom 14, roads
@@ -66,7 +71,9 @@
 //!   names of streets and places come later, as data, as `natural_earth`'s labels
 //!   do.
 //! - **Cancelling.** [`TileSource::render_cancellable`] checks its flag before the
-//!   download, between the download and the decoding, and before drawing.
+//!   download, while it waits for its turn (to request, or for a tile another thread
+//!   loads), between the download and the decoding, before reading the TileJSON
+//!   again and before drawing.
 //!
 //! # Terms, credit and privacy
 //!
@@ -91,6 +98,7 @@ mod mvt;
 #[cfg(test)]
 mod testing;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -129,6 +137,9 @@ const MAX_PARALLEL: usize = 4;
 
 /// How many decoded tiles are kept in memory.
 const DECODED: usize = 8;
+
+/// How often a thread waiting for its turn checks whether it was cancelled.
+const POLL: Duration = Duration::from_millis(50);
 
 /// The file of the cache holding the last TileJSON read.
 const TILEJSON_FILE: &str = "tilejson.json";
@@ -215,10 +226,16 @@ impl Builder {
                     current: kept,
                     read_at: None,
                     tried_at: None,
+                    refreshing: false,
+                    no_answer: false,
+                    #[cfg(test)]
+                    waiting: 0,
                 }),
+                tilejson_read: Condvar::new(),
                 unreachable_until: Mutex::new(None),
                 fetching: Semaphore::new(self.max_parallel),
                 decoded: Mutex::new(Vec::new()),
+                loading: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -301,10 +318,13 @@ impl TileSource for OpenFreeMap {
         let tilejson = inner.tilejson(None)?;
         let layers = match inner.layers(&tilejson, request.id(), &cancelled) {
             Err(error @ (TileError::Missing | TileError::Unavailable(_))) => {
+                if cancelled() {
+                    return Err(TileError::Cancelled);
+                }
                 // The planet may have moved on: read the TileJSON again, and ask its
-                // tile if it gives new URLs.
+                // tile if it says anything new (new URLs, another deepest zoom).
                 match inner.tilejson(Some(&tilejson)) {
-                    Ok(newer) if newer.template != tilejson.template => {
+                    Ok(newer) if *newer != *tilejson => {
                         inner.layers(&newer, request.id(), &cancelled)?
                     }
                     _ => return Err(error),
@@ -327,18 +347,22 @@ struct Inner {
     client: Box<dyn HttpClient>,
     cache: Option<DiskCache>,
     tilejson_url: String,
+    /// Never held across a request: a read of the TileJSON marks itself
+    /// `refreshing`, and says when it ends through `tilejson_read`.
     tilejson: Mutex<TileJsonState>,
+    tilejson_read: Condvar,
     /// Until when tiles not kept are unavailable at once, after a request found no
     /// answer.
     unreachable_until: Mutex<Option<Instant>>,
     fetching: Semaphore,
-    /// The tiles decoded last, by URL, the most recently used last. A tile being
-    /// decoded holds its slot's lock: the threads drawing from it wait for it rather
-    /// than decoding it again.
-    decoded: Mutex<Vec<(String, Arc<Slot>)>>,
+    /// The tiles decoded last, by URL, the most recently used last. Only tiles read:
+    /// a fetch that fails or is cancelled leaves nothing here.
+    decoded: Mutex<Vec<(String, Arc<Layers>)>>,
+    /// The tiles being loaded, by URL, one turn each: the threads drawing from a tile
+    /// another loads wait for it rather than loading it again (or give up when
+    /// cancelled). A URL is removed when no thread holds its turn any more.
+    loading: Mutex<HashMap<String, Arc<Semaphore>>>,
 }
-
-type Slot = Mutex<Option<Arc<Layers>>>;
 
 /// What a TileJSON says: where the tiles are, and their deepest zoom.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -363,6 +387,15 @@ struct TileJsonState {
     read_at: Option<Instant>,
     /// When a read was last tried.
     tried_at: Option<Instant>,
+    /// A read is under way: the others use `current`, or wait for the read when there
+    /// is none.
+    refreshing: bool,
+    /// The last read found no answer (offline, a timeout). With no `current`, the
+    /// next read waits only for the 5 s without network, not a minute.
+    no_answer: bool,
+    /// How many wait for a read, for the tests to know.
+    #[cfg(test)]
+    waiting: usize,
 }
 
 /// Reads a TileJSON: its first tile URL, which must hold `{z}`, `{x}` and `{y}`, and
@@ -397,46 +430,115 @@ fn parse_tilejson(bytes: &[u8]) -> Result<TileJson, String> {
 impl Inner {
     /// The TileJSON to use: the one read, read again when a day old or when `failed`
     /// (the one a tile could not be had with) is still the one read, at most once a
-    /// minute. Unavailable when none was ever read.
-    fn tilejson(&self, failed: Option<&TileJson>) -> Result<Arc<TileJson>, TileError> {
+    /// minute (or, when none was ever read and the last read found no answer, once
+    /// the 5 s without network pass). Unavailable when none was read.
+    ///
+    /// One read at a time, never under the lock: while one is under way, the others
+    /// use the TileJSON they have at once, and only those with none wait for it. A day
+    /// old TileJSON, or the one kept on disk at startup, is read again in the
+    /// background: the tiles keep drawing with it meanwhile.
+    fn tilejson(self: &Arc<Self>, failed: Option<&TileJson>) -> Result<Arc<TileJson>, TileError> {
         let mut state = lock(&self.tilejson);
-        let now = Instant::now();
-        let current = state.current.clone();
-        if let Some(current) = &current {
-            let fresh = state
-                .read_at
-                .is_some_and(|read| now.duration_since(read) < REFRESH);
-            let failing = failed.is_some_and(|failed| failed == current.as_ref());
-            if fresh && !failing {
-                return Ok(current.clone());
+        loop {
+            let now = Instant::now();
+            let current = state.current.clone();
+            let failing = matches!(
+                (failed, &current),
+                (Some(failed), Some(current)) if failed == current.as_ref()
+            );
+            if let Some(current) = &current {
+                let fresh = state
+                    .read_at
+                    .is_some_and(|read| now.duration_since(read) < REFRESH);
+                if fresh && !failing {
+                    return Ok(current.clone());
+                }
             }
+            if state.refreshing {
+                if let Some(current) = current {
+                    return Ok(current);
+                }
+                #[cfg(test)]
+                {
+                    state.waiting += 1;
+                }
+                state = self
+                    .tilejson_read
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+                #[cfg(test)]
+                {
+                    state.waiting -= 1;
+                }
+                continue;
+            }
+            // With none read and no answer, the time without network (checked by the
+            // request) is the only wait.
+            let throttled = !(current.is_none() && state.no_answer)
+                && state
+                    .tried_at
+                    .is_some_and(|tried| now.duration_since(tried) < RETRY);
+            if throttled {
+                return current.ok_or_else(unread);
+            }
+            state.refreshing = true;
+            state.tried_at = Some(now);
+            drop(state);
+            return match current {
+                Some(current) if !failing => {
+                    let inner = Arc::clone(self);
+                    let spawned = std::thread::Builder::new()
+                        .name("map-rs tilejson".into())
+                        .spawn(move || inner.refresh());
+                    if spawned.is_err() {
+                        // No thread to be had: read here.
+                        return self.refresh();
+                    }
+                    Ok(current)
+                }
+                _ => self.refresh(),
+            };
         }
-        let unread = || TileError::Unavailable("OpenFreeMap's TileJSON could not be read".into());
-        if state
-            .tried_at
-            .is_some_and(|tried| now.duration_since(tried) < RETRY)
-        {
-            return current.ok_or_else(unread);
-        }
-        state.tried_at = Some(now);
+    }
+
+    /// Reads the TileJSON, the caller having marked the state `refreshing`: the
+    /// TileJSON read, or the one kept when the read fails (an error when none is).
+    fn refresh(&self) -> Result<Arc<TileJson>, TileError> {
         // Every tile waits for it: never cancelled.
         let read = self.get(&self.tilejson_url, &|| false).and_then(|bytes| {
             let tilejson = parse_tilejson(&bytes).map_err(TileError::Unavailable)?;
             Ok((tilejson, bytes))
         });
-        match read {
-            Ok((tilejson, bytes)) => {
+        let no_answer = read.is_err() && self.offline();
+        if let (Ok((_, bytes)), Some(cache)) = (&read, &self.cache) {
+            // Kept for the next run before the read is said done.
+            cache.write_pinned(TILEJSON_FILE, bytes);
+        }
+        let mut state = lock(&self.tilejson);
+        state.refreshing = false;
+        state.no_answer = no_answer;
+        let result = match read {
+            Ok((tilejson, _)) => {
                 let tilejson = Arc::new(tilejson);
                 state.current = Some(tilejson.clone());
-                state.read_at = Some(now);
-                if let Some(cache) = &self.cache {
-                    cache.write_pinned(TILEJSON_FILE, &bytes);
-                }
+                state.read_at = Some(Instant::now());
                 Ok(tilejson)
             }
-            Err(TileError::Missing) => current.ok_or_else(unread),
-            Err(error) => current.ok_or(error),
-        }
+            Err(error) => match state.current.clone() {
+                Some(current) => Ok(current),
+                None if error == TileError::Missing => Err(unread()),
+                None => Err(error),
+            },
+        };
+        drop(state);
+        self.tilejson_read.notify_all();
+        result
+    }
+
+    /// Whether requests are unavailable at once, a request having found no answer
+    /// less than 5 s ago.
+    fn offline(&self) -> bool {
+        lock(&self.unreachable_until).is_some_and(|until| Instant::now() < until)
     }
 
     /// The shapes of the tile `id`'s data: its own tile, or the one of the TileJSON's
@@ -449,68 +551,112 @@ impl Inner {
     ) -> Result<Arc<Layers>, TileError> {
         let data = id.ancestor(id.zoom().min(tilejson.max_zoom)).unwrap_or(id);
         let url = tilejson.url(data);
-        let slot = self.slot(&url);
-        let mut decoded = lock(&slot);
-        if let Some(layers) = decoded.as_ref() {
-            return Ok(layers.clone());
+        if let Some(layers) = self.decoded(&url) {
+            return Ok(layers);
         }
-        let kept = self.cache.as_ref().and_then(|cache| cache.get(&url));
-        let bytes = match kept {
-            Some(bytes) => bytes,
-            None => {
-                let bytes = self.get(&url, cancelled)?;
-                if let Some(cache) = &self.cache {
-                    cache.put(&url, &bytes);
-                }
-                bytes
+        let gate = self.gate(&url);
+        let loaded = (|| {
+            let _turn = gate.acquire(cancelled).ok_or(TileError::Cancelled)?;
+            // Loaded by another thread while this one waited.
+            if let Some(layers) = self.decoded(&url) {
+                return Ok(layers);
             }
-        };
+            let layers = Arc::new(self.load(&url, data, cancelled)?);
+            self.keep(&url, layers.clone());
+            Ok(layers)
+        })();
+        self.ungate(&url, gate);
+        loaded
+    }
+
+    /// Reads the tile `data` at `url`: from the cache, or from the network (then kept
+    /// in the cache). A tile kept that cannot be read is removed and asked again.
+    fn load(
+        &self,
+        url: &str,
+        data: TileId,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Layers, TileError> {
+        if let Some(cache) = &self.cache
+            && let Some(bytes) = cache.get(url)
+        {
+            match decode::decode(&bytes, data) {
+                Ok(layers) => return Ok(layers),
+                // Broken on disk: asked again from the network.
+                Err(_) => cache.remove(url),
+            }
+        }
+        let bytes = self.get(url, cancelled)?;
         if cancelled() {
+            // Kept all the same: the tile may be asked again soon.
+            if let Some(cache) = &self.cache {
+                cache.put(url, &bytes);
+            }
             return Err(TileError::Cancelled);
         }
-        let layers = match decode::decode(&bytes, data) {
-            Ok(layers) => Arc::new(layers),
-            Err(why) => {
-                if let Some(cache) = &self.cache {
-                    cache.remove(&url);
-                }
-                return Err(TileError::Unavailable(format!(
-                    "the tile {data} cannot be read: {why}"
-                )));
-            }
-        };
-        *decoded = Some(layers.clone());
+        let layers = decode::decode(&bytes, data).map_err(|why| {
+            TileError::Unavailable(format!("the tile {data} cannot be read: {why}"))
+        })?;
+        if let Some(cache) = &self.cache {
+            cache.put(url, &bytes);
+        }
         Ok(layers)
     }
 
-    /// The memory slot of the tile at `url`, marked used now.
-    fn slot(&self, url: &str) -> Arc<Slot> {
-        let mut slots = lock(&self.decoded);
-        if let Some(at) = slots.iter().position(|(kept, _)| kept == url) {
-            let entry = slots.remove(at);
-            let slot = entry.1.clone();
-            slots.push(entry);
-            return slot;
+    /// The decoded tile at `url`, if kept in memory, marked used now.
+    fn decoded(&self, url: &str) -> Option<Arc<Layers>> {
+        let mut decoded = lock(&self.decoded);
+        let at = decoded.iter().position(|(kept, _)| kept == url)?;
+        let entry = decoded.remove(at);
+        let layers = entry.1.clone();
+        decoded.push(entry);
+        Some(layers)
+    }
+
+    /// Keeps the decoded tile at `url` in memory, dropping the least recently used.
+    fn keep(&self, url: &str, layers: Arc<Layers>) {
+        let mut decoded = lock(&self.decoded);
+        decoded.retain(|(kept, _)| kept != url);
+        decoded.push((url.to_owned(), layers));
+        if decoded.len() > DECODED {
+            decoded.remove(0);
         }
-        let slot = Arc::new(Mutex::new(None));
-        slots.push((url.to_owned(), slot.clone()));
-        if slots.len() > DECODED {
-            slots.remove(0);
+    }
+
+    /// The turn of the tile at `url`, shared by the threads loading it.
+    fn gate(&self, url: &str) -> Arc<Semaphore> {
+        let mut loading = lock(&self.loading);
+        loading
+            .entry(url.to_owned())
+            .or_insert_with(|| Arc::new(Semaphore::new(1)))
+            .clone()
+    }
+
+    /// Gives back the turn of the tile at `url`, removed when no other thread holds
+    /// it. Every clone of a turn is made and dropped under the lock, so the count is
+    /// right.
+    fn ungate(&self, url: &str, gate: Arc<Semaphore>) {
+        let mut loading = lock(&self.loading);
+        drop(gate);
+        if loading
+            .get(url)
+            .is_some_and(|gate| Arc::strong_count(gate) == 1)
+        {
+            loading.remove(url);
         }
-        slot
     }
 
     /// The body at `url`: Missing for a 404 or an empty body, Unavailable for no
     /// answer or another status, Cancelled when `cancelled` turns true before the
-    /// request starts. Both the flag and the time without network after a request
-    /// found no answer are checked again once its turn comes: what changed while it
-    /// waited stops it.
+    /// request starts (also while it waits for its turn). Both the flag and the time
+    /// without network after a request found no answer are checked again once its
+    /// turn comes: what changed while it waited stops it.
     fn get(&self, url: &str, cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>, TileError> {
         let check = || {
             if cancelled() {
                 return Err(TileError::Cancelled);
             }
-            if lock(&self.unreachable_until).is_some_and(|until| Instant::now() < until) {
+            if self.offline() {
                 return Err(TileError::Unavailable(
                     "OpenFreeMap could not be reached a moment ago".into(),
                 ));
@@ -519,7 +665,7 @@ impl Inner {
         };
         check()?;
         let response = {
-            let _permit = self.fetching.acquire();
+            let _permit = self.fetching.acquire(cancelled);
             check()?;
             match self.client.get(url) {
                 Ok(response) => response,
@@ -542,7 +688,7 @@ impl Inner {
     }
 }
 
-/// At most `max` requests at a time.
+/// At most `max` holders at a time: requests, or the threads loading a tile.
 struct Semaphore {
     count: Mutex<usize>,
     freed: Condvar,
@@ -565,20 +711,30 @@ impl Semaphore {
         }
     }
 
-    fn acquire(&self) -> Permit<'_> {
+    /// A turn, waiting for one if need be; `None` when `cancelled` turns true while
+    /// waiting (checked every 50 ms).
+    fn acquire(&self, cancelled: &dyn Fn() -> bool) -> Option<Permit<'_>> {
         let mut count = lock(&self.count);
         #[cfg(test)]
         self.waiting.fetch_add(1, Ordering::SeqCst);
+        let mut given_up = false;
         while *count >= self.max {
-            count = self
-                .freed
-                .wait(count)
-                .unwrap_or_else(PoisonError::into_inner);
+            if cancelled() {
+                given_up = true;
+                break;
+            }
+            count = match self.freed.wait_timeout(count, POLL) {
+                Ok((count, _)) => count,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
         }
         #[cfg(test)]
         self.waiting.fetch_sub(1, Ordering::SeqCst);
+        if given_up {
+            return None;
+        }
         *count += 1;
-        Permit(self)
+        Some(Permit(self))
     }
 }
 
@@ -587,6 +743,11 @@ impl Drop for Permit<'_> {
         *lock(&self.0.count) -= 1;
         self.0.freed.notify_one();
     }
+}
+
+/// The error of a TileJSON that could not be read, none being kept.
+fn unread() -> TileError {
+    TileError::Unavailable("OpenFreeMap's TileJSON could not be read".into())
 }
 
 /// Locks `mutex`, even poisoned: what it guards stays whole between two statements.
@@ -603,10 +764,21 @@ mod tests {
     const TILEJSON: &str = "https://tiles.example/planet";
 
     fn tilejson(version: &str) -> Vec<u8> {
+        tilejson_to(version, 14)
+    }
+
+    fn tilejson_to(version: &str, max_zoom: u8) -> Vec<u8> {
         format!(
-            r#"{{"tilejson":"3.0.0","maxzoom":14,"tiles":["https://tiles.example/{version}/{{z}}/{{x}}/{{y}}.pbf"]}}"#
+            r#"{{"tilejson":"3.0.0","maxzoom":{max_zoom},"tiles":["https://tiles.example/{version}/{{z}}/{{x}}/{{y}}.pbf"]}}"#
         )
         .into_bytes()
+    }
+
+    /// Waits until no read of the TileJSON is under way.
+    fn wait_for_refresh(map: &OpenFreeMap) {
+        while lock(&map.inner.tilejson).refreshing {
+            std::thread::yield_now();
+        }
     }
 
     /// A water tile: its left half water.
@@ -627,6 +799,8 @@ mod tests {
         tiles: Mutex<Vec<(String, HttpResponse)>>,
         offline: AtomicBool,
         calls: Mutex<Vec<String>>,
+        /// A flag each tile request sets, as a tile leaving the screen meanwhile.
+        cancel_with_tiles: Mutex<Option<Arc<AtomicBool>>>,
     }
 
     impl Fake {
@@ -660,6 +834,9 @@ mod tests {
                     tilejsons.first().cloned().unwrap_or_default()
                 };
                 return Ok(HttpResponse::new(200, body));
+            }
+            if let Some(cancel) = self.cancel_with_tiles.lock().unwrap().as_ref() {
+                cancel.store(true, Ordering::Relaxed);
             }
             let tiles = self.tiles.lock().unwrap();
             Ok(tiles
@@ -789,7 +966,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_tiles_are_unavailable_and_fail_fast() {
+    fn started_offline_the_tilejson_is_asked_again_once_the_network_may_be_back() {
         let fake = Fake::new("v1");
         fake.offline.store(true, Ordering::Relaxed);
         let map = source(&fake);
@@ -798,14 +975,43 @@ mod tests {
             Err(TileError::Unavailable(_))
         ));
         assert_eq!(fake.calls(), [TILEJSON]);
-        // Back online: the TileJSON is not asked again for a minute, so the tiles stay
-        // unavailable until then (nothing was ever read).
+        // Back online, within the 5 s without network: unavailable at once.
         fake.offline.store(false, Ordering::Relaxed);
         assert!(matches!(
             map.render(&request(1, 0, 0)),
             Err(TileError::Unavailable(_))
         ));
         assert_eq!(fake.calls(), [TILEJSON]);
+        // The 5 s passed: the TileJSON is asked again, well before a minute.
+        *lock(&map.inner.unreachable_until) = None;
+        assert_eq!(map.render(&request(1, 0, 0)), Err(TileError::Missing));
+        assert_eq!(
+            fake.calls(),
+            [TILEJSON, TILEJSON, "https://tiles.example/v1/1/0/0.pbf"]
+        );
+    }
+
+    #[test]
+    fn a_tilejson_the_server_spoils_is_asked_again_a_minute_later() {
+        let fake = Arc::new(Fake::default());
+        fake.tilejsons
+            .lock()
+            .unwrap()
+            .extend([b"<html>".to_vec(), tilejson("v1")]);
+        let map = source(&fake);
+        for _ in 0..2 {
+            assert!(matches!(
+                map.render(&request(1, 0, 0)),
+                Err(TileError::Unavailable(_))
+            ));
+        }
+        assert_eq!(fake.calls(), [TILEJSON]);
+        lock(&map.inner.tilejson).tried_at = Instant::now().checked_sub(RETRY);
+        assert_eq!(map.render(&request(1, 0, 0)), Err(TileError::Missing));
+        assert_eq!(
+            fake.calls()[1..],
+            [TILEJSON, "https://tiles.example/v1/1/0/0.pbf"]
+        );
     }
 
     #[test]
@@ -868,7 +1074,8 @@ mod tests {
         );
         let image = map.render(&request(3, 4, 2)).unwrap();
         assert_eq!(image.pixel(10, 32), Some(WATER));
-        // It tried the TileJSON once, and no tile.
+        // It tried the TileJSON once, in the background, and no tile.
+        wait_for_refresh(&map);
         assert_eq!(offline.calls(), [TILEJSON]);
         // A tile not kept is unavailable.
         assert!(matches!(
@@ -883,6 +1090,31 @@ mod tests {
         release: Mutex<std::sync::mpsc::Receiver<()>>,
         /// Whether the requests find no answer, once released.
         unreachable: bool,
+        /// The TileJSON answered, once released (else a 404).
+        tilejson: Option<Vec<u8>>,
+    }
+
+    impl Blocking {
+        /// The client, the channel saying when each request starts, and the one
+        /// releasing them.
+        fn new(
+            unreachable: bool,
+            tilejson: Option<Vec<u8>>,
+        ) -> (
+            Arc<Blocking>,
+            std::sync::mpsc::Receiver<String>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (started, starts) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let client = Arc::new(Blocking {
+                started: Mutex::new(started),
+                release: Mutex::new(released),
+                unreachable,
+                tilejson,
+            });
+            (client, starts, release)
+        }
     }
 
     impl HttpClient for Arc<Blocking> {
@@ -892,7 +1124,10 @@ mod tests {
             if self.unreachable {
                 return Err("unreachable".into());
             }
-            Ok(HttpResponse::new(404, Vec::new()))
+            match &self.tilejson {
+                Some(tilejson) if url == TILEJSON => Ok(HttpResponse::new(200, tilejson.clone())),
+                _ => Ok(HttpResponse::new(404, Vec::new())),
+            }
         }
     }
 
@@ -905,13 +1140,7 @@ mod tests {
 
     #[test]
     fn a_request_waiting_for_its_turn_sees_the_network_lost_meanwhile() {
-        let (started, starts) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel();
-        let client = Arc::new(Blocking {
-            started: Mutex::new(started),
-            release: Mutex::new(released),
-            unreachable: true,
-        });
+        let (client, starts, release) = Blocking::new(true, None);
         let map = OpenFreeMap::builder()
             .client(client)
             .max_parallel(1)
@@ -940,13 +1169,7 @@ mod tests {
 
     #[test]
     fn a_drawing_cancelled_while_waiting_for_its_turn_never_requests() {
-        let (started, starts) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel();
-        let client = Arc::new(Blocking {
-            started: Mutex::new(started),
-            release: Mutex::new(released),
-            unreachable: false,
-        });
+        let (client, starts, release) = Blocking::new(false, None);
         let map = OpenFreeMap::builder()
             .client(client)
             .max_parallel(1)
@@ -978,6 +1201,173 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_tilejson_draws_at_once_and_is_read_again_in_the_background() {
+        let dir = TempDir::new("background-refresh");
+        let cache = DiskCache::open(&dir.0, 1 << 20).unwrap();
+        cache.write_pinned(TILEJSON_FILE, &tilejson("v1"));
+        cache.put("https://tiles.example/v1/3/4/2.pbf", &water_tile());
+        let (client, starts, release) = Blocking::new(false, Some(tilejson("v2")));
+        let map = OpenFreeMap::builder()
+            .client(client)
+            .tilejson_url(TILEJSON)
+            .cache(cache)
+            .build();
+        // Drawn from the TileJSON kept while its new read waits.
+        let image = map.render(&request(3, 4, 2)).unwrap();
+        assert_eq!(image.pixel(10, 32), Some(WATER));
+        assert_eq!(starts.recv().unwrap(), TILEJSON);
+        assert!(lock(&map.inner.tilejson).refreshing);
+        assert_eq!(
+            map.tile_url_template().as_deref(),
+            Some("https://tiles.example/v1/{z}/{x}/{y}.pbf")
+        );
+        map.render(&request(3, 4, 2)).unwrap();
+        release.send(()).unwrap();
+        wait_for_refresh(&map);
+        assert_eq!(
+            map.tile_url_template().as_deref(),
+            Some("https://tiles.example/v2/{z}/{x}/{y}.pbf")
+        );
+        // The new one is kept for the next run.
+        let kept = map.cache().unwrap().read_pinned(TILEJSON_FILE).unwrap();
+        assert_eq!(kept, tilejson("v2"));
+        assert!(starts.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_tilejson_is_read_once_for_the_drawings_waiting_for_it() {
+        let (client, starts, release) = Blocking::new(false, Some(tilejson("v1")));
+        let map = OpenFreeMap::builder()
+            .client(client)
+            .tilejson_url(TILEJSON)
+            .build();
+        let inner = &map.inner;
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| inner.tilejson(None));
+            assert_eq!(starts.recv().unwrap(), TILEJSON);
+            let second = scope.spawn(|| inner.tilejson(None));
+            while lock(&inner.tilejson).waiting < 1 {
+                std::thread::yield_now();
+            }
+            release.send(()).unwrap();
+            let first = first.join().unwrap().unwrap();
+            let second = second.join().unwrap().unwrap();
+            assert_eq!(first, second);
+        });
+        assert!(starts.try_recv().is_err());
+    }
+
+    #[test]
+    fn tiles_that_fail_never_push_the_tiles_read_out_of_memory() {
+        let fake = Fake::new("v1");
+        fake.tile("https://tiles.example/v1/3/4/2.pbf", 200, water_tile());
+        let map = source(&fake);
+        map.render(&request(3, 4, 2)).unwrap();
+        for x in 0..DECODED as u32 + 2 {
+            assert_eq!(map.render(&request(4, x, 0)), Err(TileError::Missing));
+        }
+        assert!(lock(&map.inner.loading).is_empty());
+        let calls = fake.calls().len();
+        map.render(&request(3, 4, 2)).unwrap();
+        assert_eq!(fake.calls().len(), calls);
+    }
+
+    #[test]
+    fn a_drawing_cancelled_during_its_download_reads_no_tilejson() {
+        let fake = Fake::new("v1");
+        let map = source(&fake);
+        map.inner.tilejson(None).unwrap();
+        // A minute later, a missing tile would read the TileJSON again.
+        lock(&map.inner.tilejson).tried_at = Instant::now().checked_sub(RETRY);
+        let cancel = Arc::new(AtomicBool::new(false));
+        *fake.cancel_with_tiles.lock().unwrap() = Some(cancel.clone());
+        assert_eq!(
+            map.render_cancellable(&request(1, 0, 0), &cancel),
+            Err(TileError::Cancelled)
+        );
+        assert_eq!(
+            fake.calls(),
+            [TILEJSON, "https://tiles.example/v1/1/0/0.pbf"]
+        );
+    }
+
+    #[test]
+    fn a_tilejson_with_a_lower_deepest_zoom_is_tried_again() {
+        let fake = Arc::new(Fake::default());
+        fake.tilejsons
+            .lock()
+            .unwrap()
+            .extend([tilejson("v1"), tilejson_to("v1", 12)]);
+        fake.tile(
+            "https://tiles.example/v1/12/2074/1409.pbf",
+            200,
+            water_tile(),
+        );
+        let map = source(&fake);
+        map.inner.tilejson(None).unwrap();
+        lock(&map.inner.tilejson).tried_at = Instant::now().checked_sub(RETRY);
+        // Zoom 14 has no tile: the TileJSON now says zoom 12 is the deepest.
+        let image = map.render(&request(14, 2074 * 4, 1409 * 4)).unwrap();
+        assert_eq!(image.pixel(32, 32), Some(WATER));
+        assert_eq!(
+            fake.calls()[1..],
+            [
+                "https://tiles.example/v1/14/8296/5636.pbf",
+                TILEJSON,
+                "https://tiles.example/v1/12/2074/1409.pbf"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_drawing_waiting_for_a_tile_another_loads_gives_up_when_cancelled() {
+        let (client, starts, release) = Blocking::new(false, None);
+        let map = OpenFreeMap::builder().client(client).build();
+        let inner = &map.inner;
+        let tilejson = parse_tilejson(&tilejson("v1")).unwrap();
+        let id = TileId::new(3, 4, 2).unwrap();
+        let url = "https://tiles.example/v1/3/4/2.pbf";
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| inner.layers(&tilejson, id, &|| false));
+            assert_eq!(starts.recv().unwrap(), url);
+            let second =
+                scope.spawn(|| inner.layers(&tilejson, id, &|| cancel.load(Ordering::Relaxed)));
+            let gate = lock(&inner.loading).get(url).cloned().unwrap();
+            while gate.waiting.load(Ordering::SeqCst) < 1 {
+                std::thread::yield_now();
+            }
+            drop(gate);
+            // Cancelled while the first still loads.
+            cancel.store(true, Ordering::Relaxed);
+            assert_eq!(second.join().unwrap().err(), Some(TileError::Cancelled));
+            release.send(()).unwrap();
+            assert_eq!(first.join().unwrap().err(), Some(TileError::Missing));
+        });
+        assert!(lock(&inner.loading).is_empty());
+        assert!(starts.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_broken_tile_on_disk_is_asked_again_from_the_network() {
+        let dir = TempDir::new("broken-kept");
+        let url = "https://tiles.example/v1/3/4/2.pbf";
+        let cache = DiskCache::open(&dir.0, 1 << 20).unwrap();
+        cache.put(url, &[0xff; 3]);
+        let fake = Fake::new("v1");
+        fake.tile(url, 200, water_tile());
+        let map = OpenFreeMap::builder()
+            .client(fake.clone())
+            .tilejson_url(TILEJSON)
+            .cache(cache)
+            .build();
+        let image = map.render(&request(3, 4, 2)).unwrap();
+        assert_eq!(image.pixel(10, 32), Some(WATER));
+        assert_eq!(fake.calls(), [TILEJSON, url]);
+        assert_eq!(map.cache().unwrap().get(url), Some(water_tile()));
+    }
+
+    #[test]
     fn tilejsons_without_a_tile_url_are_refused() {
         assert!(parse_tilejson(b"{}").is_err());
         assert!(parse_tilejson(br#"{"tiles":["https://a/{z}/{x}.pbf"]}"#).is_err());
@@ -1001,7 +1391,7 @@ mod tests {
         std::thread::scope(|scope| {
             for _ in 0..8 {
                 scope.spawn(|| {
-                    let _permit = semaphore.acquire();
+                    let _permit = semaphore.acquire(&|| false).unwrap();
                     let now = *semaphore.count.lock().unwrap();
                     let mut most = most.lock().unwrap();
                     *most = (*most).max(now);

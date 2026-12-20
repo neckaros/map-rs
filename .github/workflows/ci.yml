@@ -98,6 +98,11 @@ jobs:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     needs: [test, lint, msrv]
     runs-on: ubuntu-latest
+    # Trusted publishing: crates.io trusts this workflow of this repository (set in the
+    # crate's settings on crates.io) and gives it a short-lived token. No secret.
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
@@ -136,17 +141,15 @@ jobs:
       - name: Install Rust toolchain
         if: steps.version.outputs.published == 'false'
         run: rustup show active-toolchain
+      - name: Authenticate with crates.io
+        if: steps.version.outputs.published == 'false'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
       - name: Publish to crates.io
         if: steps.version.outputs.published == 'false'
-        shell: bash
-        run: |
-          if [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
-            echo "The CARGO_REGISTRY_TOKEN secret is not set: add a crates.io token to the repository secrets." >&2
-            exit 1
-          fi
-          cargo publish --locked --no-verify
+        run: cargo publish --locked --no-verify
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
       - name: Report skipped version
         if: steps.version.outputs.published != 'false'
         env:

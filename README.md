@@ -66,9 +66,11 @@ Earth behind them in a `Fallback` for the tiles they cannot give.
 
 ## Publishing
 
-The CI publishes a new version to crates.io when it lands on `main`. It needs a
-`CARGO_REGISTRY_TOKEN` repository secret (a crates.io API token with the
-`publish-new` and `publish-update` scopes).
+The CI publishes a new version to crates.io when it lands on `main`, through crates.io's
+trusted publishing: the crate's settings on crates.io name this repository and its
+`ci.yml` workflow, which then gets a short-lived token. No token is stored. crates.io
+only takes a trusted publisher for a crate it already has, so the first version was
+published by hand.
 
 ## Licence
 

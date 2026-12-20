@@ -211,11 +211,7 @@ impl Builder {
                     tried_at: None,
                 }),
                 unreachable_until: Mutex::new(None),
-                fetching: Semaphore {
-                    count: Mutex::new(0),
-                    freed: Condvar::new(),
-                    max: self.max_parallel,
-                },
+                fetching: Semaphore::new(self.max_parallel),
                 decoded: Mutex::new(Vec::new()),
             }),
         }
@@ -500,29 +496,33 @@ impl Inner {
 
     /// The body at `url`: Missing for a 404 or an empty body, Unavailable for no
     /// answer or another status, Cancelled when `cancelled` turns true before the
-    /// request starts, also while it waits for its turn.
+    /// request starts. Both the flag and the time without network after a request
+    /// found no answer are checked again once its turn comes: what changed while it
+    /// waited stops it.
     fn get(&self, url: &str, cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>, TileError> {
-        if cancelled() {
-            return Err(TileError::Cancelled);
-        }
-        if lock(&self.unreachable_until).is_some_and(|until| Instant::now() < until) {
-            return Err(TileError::Unavailable(
-                "OpenFreeMap could not be reached a moment ago".into(),
-            ));
-        }
-        let answer = {
-            let _permit = self.fetching.acquire();
-            // The tile may have left the screen while it waited.
+        let check = || {
             if cancelled() {
                 return Err(TileError::Cancelled);
             }
-            self.client.get(url)
+            if lock(&self.unreachable_until).is_some_and(|until| Instant::now() < until) {
+                return Err(TileError::Unavailable(
+                    "OpenFreeMap could not be reached a moment ago".into(),
+                ));
+            }
+            Ok(())
         };
-        let response = match answer {
-            Ok(response) => response,
-            Err(why) => {
-                *lock(&self.unreachable_until) = Some(Instant::now() + BACK_OFF);
-                return Err(TileError::Unavailable(why));
+        check()?;
+        let response = {
+            let _permit = self.fetching.acquire();
+            check()?;
+            match self.client.get(url) {
+                Ok(response) => response,
+                Err(why) => {
+                    // Said before the turn is given back, so the requests waiting for
+                    // it see it.
+                    *lock(&self.unreachable_until) = Some(Instant::now() + BACK_OFF);
+                    return Err(TileError::Unavailable(why));
+                }
             }
         };
         match response.status() {
@@ -541,19 +541,36 @@ struct Semaphore {
     count: Mutex<usize>,
     freed: Condvar,
     max: usize,
+    /// How many wait for their turn, for the tests to know.
+    #[cfg(test)]
+    waiting: std::sync::atomic::AtomicUsize,
 }
 
 struct Permit<'a>(&'a Semaphore);
 
 impl Semaphore {
+    fn new(max: usize) -> Semaphore {
+        Semaphore {
+            count: Mutex::new(0),
+            freed: Condvar::new(),
+            max,
+            #[cfg(test)]
+            waiting: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
     fn acquire(&self) -> Permit<'_> {
         let mut count = lock(&self.count);
+        #[cfg(test)]
+        self.waiting.fetch_add(1, Ordering::SeqCst);
         while *count >= self.max {
             count = self
                 .freed
                 .wait(count)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+        #[cfg(test)]
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
         *count += 1;
         Permit(self)
     }
@@ -858,14 +875,61 @@ mod tests {
     struct Blocking {
         started: Mutex<std::sync::mpsc::Sender<String>>,
         release: Mutex<std::sync::mpsc::Receiver<()>>,
+        /// Whether the requests find no answer, once released.
+        unreachable: bool,
     }
 
     impl HttpClient for Arc<Blocking> {
         fn get(&self, url: &str) -> Result<HttpResponse, String> {
             let _ = self.started.lock().unwrap().send(url.to_owned());
             let _ = self.release.lock().unwrap().recv();
+            if self.unreachable {
+                return Err("unreachable".into());
+            }
             Ok(HttpResponse::new(404, Vec::new()))
         }
+    }
+
+    /// Waits until `count` requests wait for their turn.
+    fn wait_for_waiting(map: &OpenFreeMap, count: usize) {
+        while map.inner.fetching.waiting.load(Ordering::SeqCst) < count {
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_request_waiting_for_its_turn_sees_the_network_lost_meanwhile() {
+        let (started, starts) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let client = Arc::new(Blocking {
+            started: Mutex::new(started),
+            release: Mutex::new(released),
+            unreachable: true,
+        });
+        let map = OpenFreeMap::builder()
+            .client(client)
+            .max_parallel(1)
+            .build();
+        let inner = &map.inner;
+        std::thread::scope(|scope| {
+            // The first request holds the only turn, the second waits for it.
+            let first = scope.spawn(|| inner.get("https://tiles.example/first", &|| false));
+            assert_eq!(starts.recv().unwrap(), "https://tiles.example/first");
+            let second = scope.spawn(|| inner.get("https://tiles.example/second", &|| false));
+            wait_for_waiting(&map, 1);
+            // The first finds no answer: the second is unavailable at once.
+            release.send(()).unwrap();
+            assert!(matches!(
+                first.join().unwrap(),
+                Err(TileError::Unavailable(_))
+            ));
+            assert!(matches!(
+                second.join().unwrap(),
+                Err(TileError::Unavailable(_))
+            ));
+        });
+        // The second request never started.
+        assert!(starts.try_recv().is_err());
     }
 
     #[test]
@@ -875,6 +939,7 @@ mod tests {
         let client = Arc::new(Blocking {
             started: Mutex::new(started),
             release: Mutex::new(released),
+            unreachable: false,
         });
         let map = OpenFreeMap::builder()
             .client(client)
@@ -925,11 +990,7 @@ mod tests {
 
     #[test]
     fn requests_are_limited() {
-        let semaphore = Semaphore {
-            count: Mutex::new(0),
-            freed: Condvar::new(),
-            max: 2,
-        };
+        let semaphore = Semaphore::new(2);
         let most = Mutex::new(0);
         std::thread::scope(|scope| {
             for _ in 0..8 {
